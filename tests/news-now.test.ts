@@ -87,13 +87,17 @@ test('one-time scoped briefing cannot replace the automatic daily briefing',asyn
     assert.deepEqual(rows.rows.map(r=>r.purpose),['news_now','scheduled']);
   }finally{await f.db.close();}
 });
-test('Brave-only page-age results work in live flow; stale and irrelevant results never reach Luna',async()=>{
+test('Brave-only page-age hints stay excluded until publisher verified; stale and irrelevant results never reach Luna',async()=>{
   const f=await fixture();try {
     f.deps.rss=[];
     f.items[1]!.publishedAt=new Date(+now-2*86400000).toISOString();
-    const digest=await createNewsNow(f.deps)(f.request);assert.equal(digest?.outputStoryCount,1);
+    assert.equal(await createNewsNow(f.deps)(f.request),null);assert.equal(f.counts.ranking,0);
+    const deps={...f.deps,publicationVerification:{policies:[{origin:'https://example.com',approvalReference:'fixture only',approvedUntil:'2027-01-01T00:00:00Z',cacheAllowed:true}],
+      transport:{read:async(url:string,kind:'robots'|'head')=>({status:200,contentType:kind==='robots'?'text/plain':'text/html',cacheControl:'public',robotsTag:'',
+        text:kind==='robots'?'User-agent: *\nAllow: /':`<head><link rel="canonical" href="${url}"><meta property="article:published_time" content="${f.items.find(item=>item.url===url)?.publishedAt}"></head>`})}}};
+    const digest=await createNewsNow(deps)({...f.request,operationId:crypto.randomUUID()});assert.equal(digest?.outputStoryCount,1);
     f.items[0]!.publishedAt=null;
-    const empty=await createNewsNow(f.deps)({...f.request,operationId:crypto.randomUUID(),text:'Latest nonexistent topic news'});
+    const empty=await createNewsNow(deps)({...f.request,operationId:crypto.randomUUID(),text:'Latest nonexistent topic news'});
     assert.equal(empty,null);assert.equal(f.counts.ranking,1);
   }finally{await f.db.close();}
 });

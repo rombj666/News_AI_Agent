@@ -9,9 +9,11 @@ import type { Database } from '../db/database.js';
 import type { LanguageModel } from '../domain/ports.js';
 import type { RssSource } from '../retrieval/sources.js';
 import type { Fetcher } from '../retrieval/http.js';
+import { publicationPolicies } from '../retrieval/publisher-access.js';
 
 export function newsNowConfig(env:Record<string,string|undefined>) {
-  return {...schedulingConfig({...env,RUN_LIVE_SCHEDULED_PIPELINE:'YES'}),brave:braveConfig(env)};
+  return {...schedulingConfig({...env,RUN_LIVE_SCHEDULED_PIPELINE:'YES'}),brave:braveConfig(env),
+    publicationVerification:{policies:publicationPolicies(env)}};
 }
 export function validatedNewsNowConfig(env:Record<string,string|undefined>,log:(line:string)=>void) {
   try{return newsNowConfig(env);}catch(error) {
@@ -27,5 +29,5 @@ export function configuredNewsNow(env:Record<string,string|undefined>,db:{runtim
   return createNewsNow({db:db.runtime,collector:db.collector,quality:db.quality,model,
     brave:new BraveRetriever(config.brave.key,fetcher),braveLimits:config.brave.limits,
     rss:sources.map(source=>({retriever:new RssRetriever(source,fetcher),request:{source,category:source.category,limit:30}})),
-    rankingLimits:config.rankingLimits,digestLimits:config.digestLimits});
+    rankingLimits:config.rankingLimits,digestLimits:config.digestLimits,publicationVerification:config.publicationVerification});
 }

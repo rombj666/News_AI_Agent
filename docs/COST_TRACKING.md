@@ -1,5 +1,26 @@
 # Cost tracking
 
+M1.2 adds database-enforced account controls covering both OpenAI and Brave,
+independently of per-user/job budgets. `provider_resource_policies` holds explicit
+operator-approved monthly nanodollar ceilings, minute request limits, total
+in-flight limits and per-user in-flight limits. No amounts or limits are seeded
+or increased. The new channel-neutral entrypoint requires these policies;
+existing pilot entrypoints retain their existing limits when no policy is set.
+Once set, a policy applies to every metered attempt in the authoritative database.
+
+The ledger trigger atomically accounts for known estimates or retained holds and
+checks admission under a provider lock. New account admission uses a database-
+stamped accounting time, so delayed jobs cannot bypass current account/month or
+minute controls by carrying an older logical news-evaluation timestamp. Existing
+ledger rows retain their historical accounting month. Unknown unreserved cost blocks admission
+under an enabled policy. Timeouts/expired leases never refund unknown spend.
+Concurrency slots expire separately from monetary reservations; known settlements
+release slots early. Rejected admission rolls back before a network request.
+Control tables are inaccessible to request roles and contain no prompt/query
+content. Usage deletion does not refund account capacity. Calls outside this
+database/application cannot be accounted for by this mechanism, and estimates
+are not invoice guarantees. See [backend reliability](M1_2_BACKEND_RELIABILITY.md).
+
 Milestone 7: scheduled ranking and digest each enforce their configured monthly
 job-type budget, including manual usage of that type. Telegram explanation and
 preference interpretation use a separate conversation pool. All use the existing

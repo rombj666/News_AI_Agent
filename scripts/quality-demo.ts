@@ -27,7 +27,7 @@ try {
     await db.collector.transaction((tx) => persistArticle(tx,normalized));
   }
   const saved = await refreshQuality(db.quality, QUALITY_NOW);
-  console.log(`\nStored pool after ingestion deduplication: ${saved.statistics.rawArticles}`);
+  console.log(`\nSelected quality working set after ingestion: ${saved.statistics.rawArticles}`);
   console.log(`Persisted clusters: ${saved.clusters.length}; candidates: ${saved.candidates.length}`);
   for (const candidate of saved.candidates) console.log(`- ${candidate.title} (${candidate.sourceCount} sources, ${candidate.articleCount} articles)`);
   console.log('Statistics overlap: stale members can remain as historical links inside a fresh cluster.');

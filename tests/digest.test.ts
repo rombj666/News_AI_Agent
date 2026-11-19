@@ -18,6 +18,7 @@ import { renderDigest } from '../src/digest/render.js';
 import type { RankedStory } from '../src/digest/types.js';
 import { normalizeArticle } from '../src/retrieval/normalize.js';
 import { persistArticle } from '../src/retrieval/repository.js';
+import { refreshQuality } from '../src/quality/service.js';
 import { DIGEST_NOW as now, DIGEST_START as periodStart, DIGEST_END as periodEnd,
   digestTestLimits as limits, digestFixtureModel as model, seedDigestRankings } from './fixtures/digest.js';
 
@@ -32,6 +33,21 @@ async function setup(): Promise<DigestRequest> {
 }
 const run = (request: DigestRequest, provider = model, database = db.runtime) => generateDigest(database,provider,request,limits,{},now);
 const fake = (generate: LanguageModel['generate']): LanguageModel => ({model:LUNA_MODEL,generate});
+
+test('a newer quality refresh cannot change evidence or links used by an owned saved ranking',async()=>{
+  const f=await localDatabase();try {
+    const userId=await createUser(f.owner,'880004'),rankingId=await seedDigestRankings(f,userId);
+    const request={userId,operationId:crypto.randomUUID(),rankingOperationIds:[rankingId],periodStart,periodEnd};
+    const before=await loadRankedStories(f.runtime,userId,[rankingId],now,periodStart,periodEnd);
+    await f.owner.query("UPDATE articles SET description='New text must not replace old ranking evidence'");
+    await refreshQuality(f.quality,new Date(+now+1000));
+    const after=await loadRankedStories(f.runtime,userId,[rankingId],now,periodStart,periodEnd);
+    assert.deepEqual(after,before);
+    const result=await generateDigest(f.runtime,model,request,limits,{},now);
+    assert.equal(result.digest!.outputStoryCount,4);
+    assert.deepEqual(result.digest!.sections.flatMap(s=>s.items).flatMap(i=>i.sources.map(s=>s.url)).sort(),before.flatMap(s=>s.sources.map(x=>x.url)).sort());
+  }finally{await f.close();}
+});
 test('entertainment news exclusion matches entertainment category without changing preferences',()=>{
   const prefs={...initialPreferences(),exclusions:['entertainment news']};
   const story:RankedStory={rankingOperationId:crypto.randomUUID(),headline:'Fictional awards ceremony',sources:[],

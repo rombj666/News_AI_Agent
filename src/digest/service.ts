@@ -10,6 +10,7 @@ import { loadRankedStories } from './ranked-stories.js';
 import { selectDigestStories } from './selection.js';
 import { digestInstructions, digestResponseSchema, parseDigestOutput } from './schema.js';
 import type { Digest, DigestItem } from './types.js';
+import { recoverGeneration } from '../jobs/recovery.js';
 
 const requestSchema = z.object({
   userId:uuidSchema, operationId:uuidSchema, rankingOperationIds:z.array(uuidSchema).max(10),
@@ -28,13 +29,15 @@ export async function readDigest(db: Database, userId: string, id: string): Prom
 }
 
 export async function generateDigest(db: Database, model: LanguageModel, raw: DigestRequest,
-  rawLimits: ModelLimits, options: DigestOptions = {}, now = new Date()): Promise<{digest:Digest|null;replayed:boolean;reason?:'NO_ELIGIBLE_RANKED_STORIES'}> {
+  rawLimits: ModelLimits, options: DigestOptions = {}, now = new Date(), signal?:AbortSignal): Promise<{digest:Digest|null;replayed:boolean;reason?:'NO_ELIGIBLE_RANKED_STORIES'}> {
   const request = requestSchema.parse(raw);
   const config = digestConfigSchema.parse(options), limits = modelLimitsSchema.parse({maxOutputTokens:6000,...rawLimits});
   const {userId,operationId,periodStart,periodEnd} = request;
   if (!Number.isFinite(now.getTime()) || periodStart >= periodEnd || +periodEnd - +periodStart > request.windowHours*3600000
     || periodStart > now || +periodEnd > +now + 86400000) throw new ModelError('DIGEST_PERIOD_INVALID');
   if (model.model !== LUNA_MODEL) throw new ModelError('MODEL_NOT_ALLOWED');
+  signal?.throwIfAborted();
+  await recoverGeneration(db,userId,now);
   const profile = await asUser(db,userId,async tx => {
     const row = (await tx.query<{document:unknown;version:number}>(`SELECT p.document,p.version FROM user_preferences p
       JOIN users u ON u.id=p.user_id WHERE p.user_id=$1 AND u.status='active'`,[userId])).rows[0];
@@ -71,7 +74,7 @@ export async function generateDigest(db: Database, model: LanguageModel, raw: Di
   const key = await requestHash({periodParams,version:profile.version,context,config,force:request.force});
   let document: Digest | null = null;
   const result = await runModelJob(db,model,{userId,operationId,jobType:'news_digest',key,context,schema,
-    instructions:digestInstructions,limits,now,parse:value => parseDigestOutput(value,selected,config,type),
+    instructions:digestInstructions,limits,now,...(signal?{signal}:{}),parse:value => parseDigestOutput(value,selected,config,type),
     async reserve(tx) {
       const current = (await tx.query<{version:number}>(`SELECT p.version FROM user_preferences p JOIN users u ON u.id=p.user_id
         WHERE p.user_id=$1 AND u.status='active' FOR UPDATE OF p`,[userId])).rows[0];

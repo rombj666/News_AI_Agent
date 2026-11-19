@@ -1,5 +1,20 @@
 # Architecture
 
+M1.2 adds [channel-neutral background processing](M1_2_BACKEND_RELIABILITY.md)
+through `runBackendNews` and a bounded `runBackendBatch`. These internal services
+take user UUIDs and do retrieval, immutable quality, metered ranking and persisted
+digest generation without delivery. They introduce no public endpoint or auth
+system. A nullable Telegram identity permits future unlinked users while UUID
+ownership and existing Telegram checks remain intact. Existing production
+Telegram mappings and feed limits are unchanged.
+
+Run long news operations in a Cron/long-lived background context, not a short HTTP
+`waitUntil` window. The channel-neutral service enforces an eight-minute maximum
+deadline, stable child operation IDs, expiring orchestration leases and safe
+replay. It requires explicit operator provider-resource policies before network
+work; no new allowance is seeded. See the report for rollout and compatibility
+limits. The historical milestone notes below describe the original architecture.
+
 Milestone 7 adds one local [scheduled pipeline](SCHEDULING.md): shared collection
 batch -> existing quality -> existing metered ranking -> saved digest -> existing
 Telegram renderer/adapter. A persisted user/date/type claim precedes external

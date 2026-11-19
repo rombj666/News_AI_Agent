@@ -41,7 +41,7 @@ test('missing, future, invalid and page-age dates cannot silently become fresh',
   assert.equal(freshness(article(1,{publishedAt:'tomorrow'}),now,config),'invalid_date');
   assert.equal(freshness(article(1,{publishedAt:'2026-09-18T00:00:00Z'}),now,config),'future');
   assert.equal(freshness(article(1,{dateKind:'page_age'}),now,config),'uncertain_date');
-  assert.equal(freshness(article(1,{dateKind:'page_age'}),now,qualityConfigSchema.parse({allowPageAge:true})),'fresh');
+  assert.equal(freshness(article(1,{dateKind:'page_age'}),now,qualityConfigSchema.parse({allowPageAge:true})),'uncertain_date');
 });
 
 test('cross-source paraphrases form one cluster with every source URL preserved', () => {
@@ -160,11 +160,32 @@ test('confirmed publication can replace missing date without losing article iden
   assert.ok(quality.candidates.some((candidate)=>candidate.representative.id===saved.id));
 });
 
-test('bounded quality failure leaves last successful clusters intact; runtime cannot mutate them', async()=>{
+test('quality limit bounds selection; invalid input leaves snapshots intact and runtime cannot mutate them', async()=>{
+  const bounded=await refreshQuality(db.quality,now,{maxArticles:1});
+  assert.equal(bounded.statistics.rawArticles,1);
   const beforeRows=await db.runtime.query('SELECT * FROM story_clusters ORDER BY id');
-  await assert.rejects(()=>refreshQuality(db.quality,now,{maxArticles:1}),/POOL_LIMIT/);
+  await assert.rejects(()=>refreshQuality(db.quality,new Date(NaN)),/Invalid evaluation/);
   assert.deepEqual((await db.runtime.query('SELECT * FROM story_clusters ORDER BY id')).rows,beforeRows.rows);
   await assert.rejects(()=>db.runtime.query('DELETE FROM story_clusters'));
   await assert.rejects(()=>db.quality.query('SELECT * FROM messages'));
   await assert.rejects(()=>db.quality.query('SELECT * FROM retrieval_runs'));
+  await assert.rejects(()=>db.runtime.query('DELETE FROM quality_snapshot_clusters'));
+});
+
+test('more than 2000 archived articles cannot crowd out fresh bounded coverage',async()=>{
+  const f=await localDatabase();try {
+    await f.owner.exec(`INSERT INTO articles(canonical_url,title,normalized_title,title_hash,source_name,source_domain,
+      description,published_at,fetched_at,date_kind,content_kind,last_seen_at)
+      SELECT 'https://archive.example.com/'||i,'Old report '||i,'old report '||i,repeat(md5(i::text),2),'Archive','archive.example.com',
+      'Historical report','2020-01-01'::timestamptz,'2020-01-01'::timestamptz,'published','feed_excerpt','2020-01-01'::timestamptz
+      FROM generate_series(1,2100) i`);
+    const fresh=await normalizeArticle({url:'https://fresh.example.com/launch',title:'New lunar telescope opens observatory',source:'Fresh',
+      excerpt:'A new observatory opened.',publishedAt:now.toISOString(),fetchedAt:now.toISOString(),dateKind:'published',contentKind:'feed_excerpt',rawMetadata:{}});
+    await f.collector.transaction(tx=>persistArticle(tx,fresh));
+    const first=await refreshQuality(f.quality,now);
+    assert.equal(first.statistics.rawArticles,1);assert.equal(first.candidates.length,1);
+    const repeated=await refreshQuality(f.quality,now);
+    assert.equal(repeated.runId,first.runId,'identical public inputs share the same processing snapshot');
+    assert.equal((await f.owner.query('SELECT count(*)::integer AS n FROM articles')).rows[0]!.n,2101);
+  }finally{await f.close();}
 });

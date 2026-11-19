@@ -1,5 +1,46 @@
 # Setup and boundaries
 
+## Reproducible offline baseline (M1.1)
+
+The declared minimum is Node **22.12.0** (`package.json`). `.nvmrc` selects
+**22.23.3**, the runtime verified for this baseline, with its bundled npm
+**10.9.9**. Select the runtime before installing dependencies; Node 18 is below
+the supported minimum. With nvm loaded, run from the repository root:
+
+```sh
+nvm install
+nvm use
+node --version
+npm --version
+npm ci
+npm run check
+npm test
+npm run demo
+```
+
+Use the existing npm `package-lock.json` (lockfile version 3); `npm ci` restores
+the locked dependencies without updating their versions. No credentials or
+`.env` setup is needed for these commands. Dependency installation requires npm
+registry access, but the checks themselves use local dependencies.
+
+`check` runs `tsc --noEmit` over `src`, `scripts`, and `tests`, with strict
+NodeNext module resolution and an ES2022 target. There is no separate `build`
+script or emitted application bundle in this baseline. `test` runs the existing
+`tests/*.test.ts` files through Node's test runner and `tsx`, with test file
+concurrency set to one. Tests and the foundation demo preload
+`scripts/offline-guard.mjs`, which blocks real `fetch` calls; providers are
+mocked. PGlite applies migrations only to isolated test databases. The scheduler
+restart test creates a unique `.local/scheduler-test-*` directory and removes it
+afterward; it does not open the persistent bot database.
+
+Restricted execution environments must permit `tsx` to create its local IPC
+pipe. A startup `listen EPERM ... tsx-...pipe` error occurs before tests execute
+and requires local IPC permission. It does not require production credentials
+or a remote database. Validation for this milestone also cleared inherited
+environment variables so shell credentials and Node preload options were absent.
+
+## Existing live setup notes
+
 Current local scheduling setup: [SCHEDULING.md](SCHEDULING.md). Preview/confirm
 settings with `schedule:settings`, then explicitly opt into a one-run test or
 `scheduler:dev`. The latter runs polling and scheduling in one PGlite process.

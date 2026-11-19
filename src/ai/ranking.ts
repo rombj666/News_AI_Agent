@@ -25,7 +25,7 @@ export function fitRankingCandidates(candidates:StoryCandidate[],prefs:Preferenc
   return selected;
 }
 export async function rankStories(db:Database,model:LanguageModel,userId:string,operationId:string,
-  quality:QualityInput,rawLimits:RankingLimits,now=new Date(),options:{quality?:QualityOptions;requestTopic?:string}={}) {
+  quality:QualityInput,rawLimits:RankingLimits,now=new Date(),options:{quality?:QualityOptions;requestTopic?:string;signal?:AbortSignal}={}) {
   uuidSchema.parse(userId);uuidSchema.parse(operationId);uuidSchema.parse(quality.runId);
   const limits=modelLimitsSchema.parse(rawLimits);
   if(model.model!==LUNA_MODEL) fail('MODEL_NOT_ALLOWED');
@@ -42,15 +42,17 @@ export async function rankStories(db:Database,model:LanguageModel,userId:string,
     if(!result.rows[0]) fail('RANKING_USER_NOT_READY');
     return preferencesSchema.parse(result.rows[0]!.document);
   });
-  // Verify the supplied candidates belong to the active persisted quality snapshot.
+  // Pin the exact immutable evidence, including text and links, not just IDs.
   for(const c of candidates) {
-    const result=await db.query(`SELECT id FROM story_clusters WHERE id=$1 AND quality_run_id=$2 AND representative_article_id=$3 AND active=true`,[c.clusterId,quality.runId,c.representative.id]);
+    const result=await db.query(`SELECT cluster_id FROM quality_snapshot_clusters
+      WHERE cluster_id=$1 AND quality_run_id=$2 AND candidate=$3::jsonb`,[c.clusterId,quality.runId,JSON.stringify(c)]);
     if(!result.rows.length) fail('QUALITY_SNAPSHOT_STALE');
   }
   const context=rankingContext(prefs,candidates,options.requestTopic);
   const key=await requestHash({context,qualityRun:quality.runId,model:model.model,limits:{...limits,monthlyBudgetNanodollars:limits.monthlyBudgetNanodollars.toString()}});
   const result=await runModelJob(db,model,{userId,operationId,jobType:'news_ranking',key,
-    instructions:rankingInstructions,context,schema:rankingJsonSchema,limits,now,
+    instructions:rankingInstructions,context,schema:rankingJsonSchema,limits,now,...(options.signal?{signal:options.signal}:{}),
+    reserve:async tx=>{await tx.query('UPDATE job_runs SET quality_run_id=$3 WHERE id=$1 AND user_id=$2',[operationId,userId,quality.runId]);},
     parse(value) {
       const parsed=rankingOutputSchema.safeParse(value);
       if(!parsed.success) throw new ModelError('MODEL_OUTPUT_INVALID');

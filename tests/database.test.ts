@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { localDatabase } from '../scripts/local-db.js';
 import { loadMigrations, migrate } from '../scripts/migrations.js';
-import { asUser } from '../src/db/database.js';
+import { asUser,type Database } from '../src/db/database.js';
+import { PGlite } from '@electric-sql/pglite';
+import { databaseReadiness } from '../src/production/readiness.js';
 import { createUser } from '../src/services/identity.js';
 import { decideProposal, proposePreferences, readPreferences } from '../src/services/preferences.js';
 import { createConversation, saveMessage, searchHistory } from '../src/services/history.js';
@@ -133,4 +135,50 @@ test('scheduled occurrences have an owner-scoped uniqueness constraint', async (
   await asUser(db.runtime, alice, (tx) => tx.query(sql, [alice]));
   await assert.rejects(() => asUser(db.runtime, alice, (tx) => tx.query(sql, [alice])));
   await asUser(db.runtime, bob, (tx) => tx.query(sql, [bob]));
+});
+
+test('0012/0013 upgrade populated legacy data without losing holds, rewriting publication dates or seeding allowances',async()=>{
+  const engine=new PGlite();await engine.waitReady;
+  const owner:Database={query:<T>(sql:string,params?:unknown[])=>engine.query<T>(sql,params),exec:sql=>engine.exec(sql),
+    transaction:work=>engine.transaction(tx=>work({query:<T>(sql:string,params?:unknown[])=>tx.query<T>(sql,params),exec:sql=>tx.exec(sql)}))};
+  try {
+    const migrations=await loadMigrations();
+    await migrate(owner,migrations.filter(m=>m.name<'0012_'));
+    const id=crypto.randomUUID();
+    await owner.query(`INSERT INTO retrieval_runs(id,provider,query,category,since_at,request_key,item_limit,started_at,reserved_cost_nanodollars,pricing_version)
+      VALUES($1,'brave','public fixture','world',$2,'legacy',3,$2,5000000,'fixture')`,[id,now.toISOString()]);
+    await recordSharedUsage(owner,entry({operationId:id,provider:'brave',model:null,status:'unknown',inputTokens:null,cachedInputTokens:null,
+      outputTokens:null,searchCalls:1,estimatedCostNanodollars:null}));
+    await owner.query(`INSERT INTO articles(canonical_url,title,normalized_title,title_hash,source_name,source_domain,description,published_at,fetched_at,date_kind,content_kind)
+      VALUES('https://example.com/legacy','Legacy publication','legacy publication',repeat('a',64),'Example','example.com','Public fixture',$1,$1,'published','snippet')`,[now.toISOString()]);
+    await migrate(owner,migrations.filter(m=>m.name.startsWith('0012_')));
+    const row=(await owner.query('SELECT held_nanodollars,unknown_unreserved,month_start::text FROM provider_usage_months')).rows[0]!;
+    assert.equal(Number(row.held_nanodollars),5000000);assert.equal(row.unknown_unreserved,0);assert.equal(row.month_start,'2026-09-01');
+    assert.equal(Number((await owner.query('SELECT reserved_cost_nanodollars FROM ai_usage')).rows[0]!.reserved_cost_nanodollars),5000000);
+    assert.equal((await owner.query('SELECT count(*)::integer AS n FROM provider_resource_policies')).rows[0]!.n,0);
+    assert.equal((await owner.query("SELECT current_setting('row_security') AS setting")).rows[0]!.setting,'on');
+    await migrate(owner,migrations.filter(m=>m.name.startsWith('0013_')));
+    const article=(await owner.query<{published_at:Date;publication_provenance:unknown}>('SELECT published_at,publication_provenance FROM articles')).rows[0]!;
+    assert.equal(article.published_at.toISOString(),now.toISOString());assert.equal(article.publication_provenance,null);
+    assert.deepEqual(await migrate(owner,migrations),[]);
+  }finally{await engine.close();}
+});
+
+test('readiness checks current schema, restricted grants, forced RLS and enabled accounting triggers without writes',async()=>{
+  await databaseReadiness(db.runtime,'news_runtime');
+  await databaseReadiness(db.collector,'news_collector');
+  await databaseReadiness(db.quality,'news_quality');
+  assert.equal((await db.owner.query('SELECT * FROM publisher_metadata_requests')).rows.length,0);
+  await db.owner.exec('ALTER TABLE ai_usage DISABLE TRIGGER provider_resources');
+  try{await assert.rejects(()=>databaseReadiness(db.runtime,'news_runtime'),/DATABASE_SECURITY_NOT_READY/);}
+  finally{await db.owner.exec('ALTER TABLE ai_usage ENABLE TRIGGER provider_resources');}
+  await db.owner.exec('ALTER TABLE user_preferences NO FORCE ROW LEVEL SECURITY');
+  try{await assert.rejects(()=>databaseReadiness(db.collector,'news_collector'),/DATABASE_SECURITY_NOT_READY/);}
+  finally{await db.owner.exec('ALTER TABLE user_preferences FORCE ROW LEVEL SECURITY');}
+  await db.owner.exec('GRANT CREATE ON SCHEMA public TO news_runtime');
+  try{await assert.rejects(()=>databaseReadiness(db.runtime,'news_runtime'),/DATABASE_SECURITY_NOT_READY/);}
+  finally{await db.owner.exec('REVOKE CREATE ON SCHEMA public FROM news_runtime');}
+  await db.owner.exec('REVOKE INSERT ON publication_date_cache FROM news_collector');
+  try{await assert.rejects(()=>databaseReadiness(db.collector,'news_collector'),/DATABASE_GRANTS_NOT_READY/);}
+  finally{await db.owner.exec('GRANT INSERT ON publication_date_cache TO news_collector');}
 });

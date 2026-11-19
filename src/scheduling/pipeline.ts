@@ -31,14 +31,19 @@ export async function runScheduledPipeline(deps:PipelineDeps,userId:string,teleg
     return inserted.rows[0];
   });
   if(!claim) return {status:'already_attempted'};
+  // Only retrieval/quality/generation share this execution deadline. Delivery
+  // retains its existing signal and behavior and is deliberately out of scope.
+  const workController=new AbortController();
+  const workTimer=setTimeout(()=>workController.abort(new ModelError('BACKEND_DEADLINE_EXCEEDED')),8*60000);
+  const workSignal=AbortSignal.any([workController.signal,...(signal?[signal]:[])]);
   let stage='retrieval';
   const update=async(fields:string,values:unknown[])=>asUser(db,userId,tx=>tx.query(`UPDATE scheduled_pipeline_runs SET ${fields} WHERE user_id=$1 AND id=$2`,[userId,claim.id,...values]));
   try {
     signal?.throwIfAborted();
-    const retrieval=await sharedCollection(deps.collector,deps.sources,now,signal,clock);
+    const retrieval=await sharedCollection(deps.collector,deps.sources,now,workSignal,clock);
     await update('retrieval_result=$3::jsonb',[JSON.stringify(retrieval)]);
     if(retrieval.some(r=>r.status==='running')) throw new ModelError('SHARED_COLLECTION_IN_PROGRESS');
-    stage='quality';signal?.throwIfAborted();
+    stage='quality';workSignal.throwIfAborted();
     const quality=await refreshQuality(deps.quality,now);
     await update('candidate_count=$3',[quality.candidates.length]);
     if(!quality.candidates.length) {
@@ -51,14 +56,14 @@ export async function runScheduledPipeline(deps:PipelineDeps,userId:string,teleg
       AND (generated_at AT TIME ZONE $3)::date=$4::date ORDER BY generated_at DESC LIMIT 1`,[userId,type,profile.document.timezone,due.localDate])).rows[0]?.document);
     let digest=existing??null;
     if(!digest) {
-      stage='ranking';signal?.throwIfAborted();
+      stage='ranking';workSignal.throwIfAborted();
       quality.candidates=fitRankingCandidates(quality.candidates,profile.document,deps.rankingLimits);
       await update("ranking_status='running'",[]);
-      await rankStories(db,deps.model,userId,claim.ranking_id,quality,{...deps.rankingLimits,budgetScope:'job_type'},now);
+      await rankStories(db,deps.model,userId,claim.ranking_id,quality,{...deps.rankingLimits,budgetScope:'job_type'},clock.now(),{signal:workSignal});
       await update("ranking_status='succeeded'",[]);
-      stage='digest';signal?.throwIfAborted();
+      stage='digest';workSignal.throwIfAborted();
       const result=await generateDigest(db,deps.model,{userId,operationId:claim.id,rankingOperationIds:[claim.ranking_id],
-        periodStart:new Date(+now-86400000),periodEnd:now,type}, {...deps.digestLimits,budgetScope:'job_type'},{},now);
+        periodStart:new Date(+now-86400000),periodEnd:now,type}, {...deps.digestLimits,budgetScope:'job_type'},{},clock.now(),workSignal);
       digest=result.digest;
       if(!digest) {
         await update("status='no_fresh',completed_at=$3,delivery_status='skipped'",[clock.now().toISOString()]);
@@ -78,5 +83,5 @@ export async function runScheduledPipeline(deps:PipelineDeps,userId:string,teleg
     await update('status=$3,failure_stage=$4,failure_code=$5,completed_at=$6,delivery_status=$7,ranking_status=CASE WHEN ranking_status=\'running\' THEN \'failed\' ELSE ranking_status END',
       [uncertain?'uncertain':'failed',stage,code,clock.now().toISOString(),stage==='delivery'?(uncertain?'uncertain':'failed'):'not_started']);
     return {status:uncertain?'uncertain':'failed',runId:claim.id,failureStage:stage,failureCode:code};
-  }
+  } finally {clearTimeout(workTimer);}
 }

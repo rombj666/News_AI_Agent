@@ -1,6 +1,7 @@
 import type { NewsCandidate } from '../domain/ports.js';
 import { publicHttpsUrl } from './http.js';
 import { safeImageUrl } from './images.js';
+import type { PublicationEvidence } from '../domain/publication.js';
 
 export function plainText(value: string): string {
   return value.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
@@ -57,6 +58,7 @@ export function parseDate(value: unknown): string | null {
 }
 
 export interface NormalizedArticle {
+  publicationProvenance?:PublicationEvidence;
   imageUrl?: string | null;
   canonicalUrl: string; originalUrl: string; title: string; normalizedTitle: string; titleHash: string;
   source: string; sourceDomain: string; description: string; publishedAt: string | null; fetchedAt: string;

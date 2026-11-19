@@ -26,6 +26,7 @@ export async function localDatabase(dataDir?: string) {
     await migrate(owner, await loadMigrations());
     // Test-only role; production provisioning must use a separate login/credential.
     await owner.exec(`
+      REVOKE CREATE ON SCHEMA public FROM PUBLIC;
       DO $$ BEGIN
         IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'news_runtime') THEN
           CREATE ROLE news_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS;
@@ -50,6 +51,10 @@ export async function localDatabase(dataDir?: string) {
       GRANT SELECT, INSERT ON quality_runs TO news_quality;
       GRANT SELECT, INSERT, UPDATE, DELETE ON story_clusters, article_cluster_members TO news_quality;
       GRANT SELECT ON story_clusters, article_cluster_members TO news_runtime;
+      GRANT SELECT, INSERT ON quality_snapshot_clusters TO news_quality;
+      GRANT SELECT ON quality_snapshot_clusters TO news_runtime;
+      GRANT EXECUTE ON FUNCTION provider_policy_enabled(text) TO news_runtime,news_collector;
+      GRANT SELECT,INSERT,UPDATE ON publication_date_cache,publisher_metadata_requests TO news_collector;
       GRANT SELECT, INSERT, UPDATE ON digests, digest_items TO news_runtime;
       GRANT SELECT, INSERT, UPDATE ON telegram_sessions, telegram_updates, telegram_deliveries, user_feedback TO news_runtime;
       GRANT SELECT ON delivery_settings TO news_runtime;

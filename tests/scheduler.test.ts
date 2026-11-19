@@ -16,6 +16,8 @@ import { runModelJob } from '../src/ai/metered.js';
 import { localDatabase } from '../scripts/local-db.js';
 import { mkdir,mkdtemp,rm } from 'node:fs/promises';
 import { resolve,dirname,join } from 'node:path';
+import { runBackendNews,runBackendBatch } from '../src/jobs/news.js';
+import { childOperationId } from '../src/domain/hash.js';
 const prefs={...initialPreferences(),deliveryEnabled:true};
 test('07:00 local user is due, earlier user is not, disabled user is skipped',()=>{
   assert.equal(occurrence(now,prefs)?.scheduledFor.toISOString(),'2026-09-26T23:00:00.000Z');
@@ -220,4 +222,77 @@ test('interrupted run remains claimed after restart and cannot rebill',async()=>
     assert.equal((await runScheduledPipeline(f.deps,f.userId,f.telegramId,now)).status,'already_attempted');
     assert.deepEqual(f.counts,{retrieval:0,ranking:0,digest:0});
   } finally {await f.db.close();}
+});
+
+test('channel-neutral processing supports unlinked UUID users, shared retrieval and owned idempotent digests',async()=>{
+  const f=await schedulerFixture();try {
+    const second=(await f.db.owner.query<{id:string}>('INSERT INTO users DEFAULT VALUES RETURNING id')).rows[0]!.id;
+    await f.db.owner.query('INSERT INTO user_preferences(user_id,document) VALUES($1,$2::jsonb)',[second,JSON.stringify(initialPreferences())]);
+    const firstId=crypto.randomUUID(),secondId=crypto.randomUUID();
+    await assert.rejects(()=>runBackendNews(f.deps,{userId:f.userId,operationId:firstId,now}),/PROVIDER_POLICY_REQUIRED/);
+    assert.equal(f.counts.retrieval,0);
+    await f.db.owner.query("INSERT INTO provider_resource_policies VALUES('openai',1000000000,100,10,2)");
+    const first=await runBackendNews(f.deps,{userId:f.userId,operationId:firstId,now});
+    const next=await runBackendNews(f.deps,{userId:second,operationId:secondId,now});
+    assert.ok(first&&next);assert.notEqual(first.userId,next.userId);
+    assert.deepEqual(f.counts,{retrieval:1,ranking:2,digest:2});assert.equal(f.transport.sent.length,0);
+    const repeat=await runBackendNews(f.deps,{userId:f.userId,operationId:firstId,now});
+    assert.equal(repeat?.id,first.id);assert.deepEqual(f.counts,{retrieval:1,ranking:2,digest:2});
+    const other=await asUser(f.db.runtime,second,tx=>tx.query('SELECT id FROM digests WHERE id=$1',[first.id]));
+    assert.equal(other.rows.length,0);
+    assert.equal((await f.db.owner.query('SELECT count(*)::integer AS n FROM quality_runs')).rows[0]!.n,1);
+  }finally{await f.db.close();}
+});
+
+test('expired collection batch resumes completed source IDs without repeating a paid request',async()=>{
+  const f=await schedulerFixture();try {
+    let calls=0;
+    const sources=[{retriever:{provider:'brave' as const,collect:async()=>{calls++;return {items:f.items,fetched:2,failures:[],notModified:false,etag:null,lastModified:null};}},
+      request:{query:'public fixture news',category:'world',limit:3},limits:{braveCostPerRequest:1000n,monthlyBudget:100000n,dailyRequests:10,pricingVersion:'fixture'}}];
+    const first=await sharedCollection(f.db.collector,sources,now,undefined,{now:()=>now});
+    await f.db.owner.query("UPDATE scheduled_collection_batches SET status='running',completed_at=NULL,lease_expires_at=$1",[now.toISOString()]);
+    const resumed=await sharedCollection(f.db.collector,sources,now,undefined,{now:()=>new Date(+now+1000)});
+    assert.equal(calls,1);assert.equal(resumed[0]?.runId,first[0]?.runId);
+    assert.equal(resumed[0]?.status,'succeeded');
+  }finally{await f.db.close();}
+});
+
+test('expired orchestrator reuses its saved ranking rather than generating another one',async()=>{
+  const f=await schedulerFixture();try {
+    await f.db.owner.query("INSERT INTO provider_resource_policies VALUES('openai',1000000000,100,10,2)");
+    const id=crypto.randomUUID();
+    let fail=true;
+    const patched={...f.deps,model:{...f.deps.model,generate:async(request:Parameters<typeof f.deps.model.generate>[0])=>{
+      const data=JSON.parse(request.context);if(data.stories[0]?.sources&&fail){fail=false;throw new ModelError('FIXTURE_STOP');}
+      return f.deps.model.generate(request);
+    }}};
+    await assert.rejects(()=>runBackendNews(patched,{userId:f.userId,operationId:id,now}),/FIXTURE_STOP/);
+    const rankingId=await childOperationId(id,'ranking');
+    assert.equal((await asUser(f.db.runtime,f.userId,tx=>tx.query("SELECT status FROM job_runs WHERE id=$1",[rankingId]))).rows[0]!.status,'succeeded');
+    await assert.rejects(()=>runBackendNews(patched,{userId:f.userId,operationId:id,now}),/BACKEND_ALREADY_ATTEMPTED/);
+    assert.equal(f.counts.ranking,1,'unknown failed child must not cause another ranking or digest attempt');
+  }finally{await f.db.close();}
+});
+
+test('background deadline bounds an uncooperative retrieval and batch respects an expired deadline',async()=>{
+  const f=await schedulerFixture();try {
+    await f.db.owner.query("INSERT INTO provider_resource_policies VALUES('openai',1000000000,100,10,2)");
+    const source=f.deps.sources[0]!;
+    const deps={...f.deps,sources:[{...source,retriever:{...source.retriever,collect:async()=>new Promise<never>(()=>{})}}]};
+    await assert.rejects(()=>runBackendNews(deps,{userId:f.userId,operationId:crypto.randomUUID(),now,deadlineMs:5}),/BACKEND_DEADLINE_EXCEEDED/);
+    const skipped=await runBackendBatch(f.deps,[{userId:f.userId,operationId:crypto.randomUUID(),now}],new Date(Date.now()-1));
+    assert.deepEqual(skipped,[]);assert.equal(f.counts.ranking,0);assert.equal(f.transport.sent.length,0);
+  }finally{await f.db.close();}
+});
+
+test('an expired orchestrator resumes already committed children without additional paid attempts',async()=>{
+  const f=await schedulerFixture();try {
+    await f.db.owner.query("INSERT INTO provider_resource_policies VALUES('openai',1000000000,100,10,2)");
+    const id=crypto.randomUUID(),request={userId:f.userId,operationId:id,now};
+    const first=await runBackendNews(f.deps,request);
+    await asUser(f.db.runtime,f.userId,tx=>tx.query(`UPDATE job_runs SET status='running',lease_expires_at=$3,
+      result='{"lease":"interrupted"}'::jsonb WHERE id=$1 AND user_id=$2`,[id,f.userId,new Date(+now-1).toISOString()]));
+    const second=await runBackendNews(f.deps,request);
+    assert.equal(first!.id,second!.id);assert.deepEqual(f.counts,{retrieval:1,ranking:1,digest:1});
+  }finally{await f.db.close();}
 });

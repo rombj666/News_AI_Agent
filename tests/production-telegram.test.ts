@@ -7,6 +7,7 @@ import type { Database } from '../src/db/database.js';
 import { productionPreflight } from '../src/production/preflight.js';
 import { runLiveChecks } from '../src/production/live-check.js';
 import { ModelError } from '../src/ai/openai.js';
+import { readFile } from 'node:fs/promises';
 
 const token='123456:abcdefghijklmnopqrstuvwxyz0123456789',secret='s'.repeat(32);
 const userId='11111111-1111-4111-8111-111111111111';
@@ -24,7 +25,7 @@ const scheduledEnv={...productionEnv,PRODUCTION_SCHEDULE_ENABLED:'YES',OPENAI_AP
 function fakeDatabases(events:string[]) {
   const database=(role:string):Database=>({
     async exec(){throw Error('unexpected exec');},
-    async query<T>(){events.push(role);return {rows:[{id:userId}] as T[]};},
+    async query<T>(){events.push(role);return {rows:[{id:userId,ready:true}] as T[]};},
     async transaction(work){return work(database(role));},
   });
   return ()=>({runtime:database('runtime'),collector:database('collector'),quality:database('quality'),
@@ -55,7 +56,8 @@ for(const field of ['OPENAI_RANKING_MONTHLY_BUDGET_NANODOLLARS','OPENAI_DIGEST_M
 test('readiness validates all three database roles; disabled schedule needs no AI budgets',async()=>{
   for(const env of [productionEnv,scheduledEnv]) {
     const events:string[]=[];await productionReady(env,fakeDatabases(events));
-    assert.deepEqual(events,['runtime','runtime','runtime','runtime','collector','quality','close']);
+    assert.deepEqual(events,[...Array(6).fill('runtime'),...Array(8).fill('collector'),...Array(4).fill('quality'),
+      'runtime','runtime','runtime','runtime','collector','quality','close']);
   }
 });
 test('readiness refuses an enabled Brave query without explicit key and accounting config',async()=>{
@@ -128,4 +130,33 @@ test('Worker database transaction destroys its connection before subsequent outb
   await db.transaction(async tx=>{await tx.query('SELECT 1');events.push('work-complete');});
   events.push('outbound-fetch');
   assert.deepEqual(events,['connect','BEGIN',"SELECT set_config('statement_timeout','30000',true),set_config('idle_in_transaction_session_timeout','30000',true)",'SELECT 1','work-complete','COMMIT','release:true','outbound-fetch']);
+});
+
+test('ambiguous commit is rolled back and discarded without retrying work or releasing a reusable connection',async()=>{
+  const events:string[]=[];let work=0,connections=0;
+  const client={async query(sql:string){events.push(sql);if(sql==='COMMIT')throw Error('COMMIT_UNKNOWN');return {rows:[]};},
+    release(destroy?:boolean){events.push(`release:${destroy}`);}};
+  const pool:TransactionPool={async connect(){connections++;return client;},async end(){}};
+  await assert.rejects(()=>pooledDatabase(pool).transaction(async()=>{work++;}),/COMMIT_UNKNOWN/);
+  assert.equal(work,1);assert.equal(connections,1);assert.deepEqual(events.slice(-3),['COMMIT','ROLLBACK','release:true']);
+});
+
+test('runtime connections reject table ownership and elevated roles before application work',async()=>{
+  for(const field of ['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','owns_tables','elevated']) {
+    const events:string[]=[];let work=0;
+    const client={async query(sql:string){events.push(sql);return {rows:[{name:'news_runtime',[field]:true}]};},
+      release(destroy?:boolean){events.push(`release:${destroy}`);}};
+    const pool:TransactionPool={async connect(){return client;},async end(){}};
+    await assert.rejects(()=>pooledDatabase(pool,'news_runtime').transaction(async()=>{work++;}),/UNSAFE_DATABASE_ROLE/);
+    assert.equal(work,0);assert.deepEqual(events.slice(-2),['ROLLBACK','release:true']);
+  }
+});
+
+test('staging configuration has no public routes, timers, paid providers or publisher access enabled',async()=>{
+  const config=JSON.parse(await readFile(new URL('../wrangler.staging.jsonc',import.meta.url),'utf8'));
+  assert.equal(config.name,'personalized-news-ai-agent-staging');assert.equal(config.workers_dev,false);
+  assert.equal(config.preview_urls,false);assert.deepEqual(config.routes,[]);assert.deepEqual(config.triggers.crons,[]);
+  assert.equal(config.vars.TELEGRAM_AI_ENABLED,'NO');assert.equal(config.vars.PRODUCTION_SCHEDULE_ENABLED,'NO');
+  assert.equal(config.vars.SCHEDULE_BRAVE_QUERY,'');assert.equal(config.vars.PUBLISHER_DATE_POLICIES_JSON,'[]');
+  for(const name of ['DATABASE_URL','OPENAI_API_KEY','BRAVE_API_KEY','TELEGRAM_BOT_TOKEN'])assert.equal(config.vars[name],undefined);
 });

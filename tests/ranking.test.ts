@@ -14,6 +14,8 @@ import type { LanguageModel } from '../src/domain/ports.js';
 import { normalizeArticle } from '../src/retrieval/normalize.js';
 import { persistArticle } from '../src/retrieval/repository.js';
 import { refreshQuality } from '../src/quality/service.js';
+import { runModelJob } from '../src/ai/metered.js';
+import { recoverGeneration } from '../src/jobs/recovery.js';
 
 const now=new Date('2026-09-17T12:00:00Z');
 let db:Awaited<ReturnType<typeof localDatabase>>,quality:QualityInput;
@@ -126,4 +128,94 @@ test('retrieval diagnostics expose field names and allowance code, never arbitra
   assert.equal(safeLiveError(new LiveConfigError('Required field: RUN_LIVE_RETRIEVAL')),'Required field: RUN_LIVE_RETRIEVAL');
   assert.ok(!safeLiveError(new Error('https://private/?key=secret')).includes('secret'));
   assert.throws(()=>liveRetrievalConfig({BRAVE_API_KEY:'secret'}),e=>String(e).includes('RUN_LIVE_RETRIEVAL')&&!String(e).includes('secret'));
+});
+
+test('rankings can finish against immutable evidence after another refresh changes the current clusters',async()=>{
+  const uid=await user();
+  await db.owner.query("UPDATE articles SET description='Updated coverage after snapshot' WHERE id=$1",[quality.candidates[0]!.representative.id]);
+  await refreshQuality(db.quality,new Date(+now+1000));
+  const result=await rankStories(db.runtime,fake(),uid,crypto.randomUUID(),quality,limits,now);
+  assert.equal(result.stories.length,quality.candidates.length);
+  const altered=structuredClone(quality);altered.candidates[0]!.representative.description='Injected evidence';
+  await assert.rejects(()=>rankStories(db.runtime,fake(),uid,crypto.randomUUID(),altered,limits,now),/QUALITY_SNAPSHOT_STALE/);
+});
+
+test('expired generation is terminalized without releasing unknown costs or repeating the model request',async()=>{
+  const f=await localDatabase();try {
+    const uid=await createUser(f.owner,'880001'),id=crypto.randomUUID();
+    await asUser(f.runtime,uid,async tx=>{
+      await tx.query(`INSERT INTO job_runs(id,user_id,job_type,occurrence_key,status,attempts,request_key,created_at,updated_at,lease_expires_at)
+        VALUES($1::uuid,$2,'news_ranking',$1::text,'running',1,'abandoned',$3,$3,$3)`,[id,uid,now.toISOString()]);
+      await tx.query(`INSERT INTO ai_usage(user_id,scope,operation_id,attempt,provider,model,job_type,status,search_calls,
+        reserved_cost_nanodollars,rate_snapshot,execution_time_ms,created_at)
+        VALUES($1,'user',$2,1,'openai','gpt-5.6-luna','news_ranking','unknown',0,1000,'{}',0,$3)`,[uid,id,now.toISOString()]);
+    });
+    assert.equal(await recoverGeneration(f.runtime,uid,now),1);
+    let calls=0;
+    await assert.rejects(()=>runModelJob(f.runtime,{model:LUNA_MODEL,generate:async()=>{calls++;throw Error();}},
+      {userId:uid,operationId:id,jobType:'news_ranking',key:'abandoned',context:'{}',instructions:'fixture',schema:{},limits,now,parse:v=>v}),/ALREADY_ATTEMPTED/);
+    assert.equal(calls,0);
+    const ledger=(await asUser(f.runtime,uid,tx=>tx.query('SELECT status,reserved_cost_nanodollars,estimated_cost_nanodollars FROM ai_usage'))).rows[0]!;
+    assert.equal(ledger.status,'unknown');assert.equal(Number(ledger.reserved_cost_nanodollars),1000);assert.equal(ledger.estimated_cost_nanodollars,null);
+  }finally{await f.close();}
+});
+
+test('account-wide OpenAI admission is atomic across users and reservations settle to actual estimates',async()=>{
+  const f=await localDatabase();try {
+    const alice=await createUser(f.owner,'880002'),bob=await createUser(f.owner,'880003');
+    await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',800000,100,10,2)");
+    await assert.rejects(()=>f.runtime.query('SELECT * FROM provider_usage_months'));
+    await assert.rejects(()=>f.runtime.query('DELETE FROM provider_resource_policies'));
+    let enter!:()=>void,release!:()=>void,calls=0;
+    const entered=new Promise<void>(r=>{enter=r;}),gate=new Promise<void>(r=>{release=r;});
+    const provider:LanguageModel={model:LUNA_MODEL,generate:async()=>{calls++;enter();await gate;return {text:'{}',usage:{inputTokens:10,cachedInputTokens:0,outputTokens:10},requestId:null};}};
+    const input=(uid:string)=>({userId:uid,operationId:crypto.randomUUID(),jobType:'news_ranking' as const,key:'fixture',instructions:'fixture',context:'{}',schema:{},
+      limits:{maxInputTokens:2048,maxOutputTokens:128,monthlyBudgetNanodollars:10000000n},now,parse:(v:unknown)=>v});
+    const running=runModelJob(f.runtime,provider,input(alice));await entered;
+    const immediate:LanguageModel={model:LUNA_MODEL,generate:async()=>{calls++;return {text:'{}',usage:{inputTokens:10,cachedInputTokens:0,outputTokens:10},requestId:null};}};
+    try{await assert.rejects(()=>runModelJob(f.runtime,immediate,{...input(bob),now:new Date('2026-10-17T12:00:00Z')}),/PROVIDER_ACCOUNT_BUDGET_EXCEEDED/);}
+    finally{release();}
+    await running;assert.equal(calls,1);
+    await runModelJob(f.runtime,provider,input(bob));assert.equal(calls,2);
+    const totals=(await f.owner.query("SELECT held_nanodollars FROM provider_usage_months WHERE provider='openai'")).rows[0]!;
+    assert.equal(Number(totals.held_nanodollars),28000);
+  }finally{await f.close();}
+});
+
+test('provider concurrency, per-user isolation and minute throttling reject before another model call',async()=>{
+  const f=await localDatabase();try {
+    const alice=await createUser(f.owner,'880010'),bob=await createUser(f.owner,'880011');
+    await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',10000000,100,2,1)");
+    let entered1!:()=>void,entered2!:()=>void,release!:()=>void,calls=0;
+    const gate=new Promise<void>(r=>{release=r;}),first=new Promise<void>(r=>{entered1=r;}),second=new Promise<void>(r=>{entered2=r;});
+    const provider:LanguageModel={model:LUNA_MODEL,generate:async()=>{calls++;if(calls===1)entered1();else entered2();await gate;
+      return {text:'{}',usage:{inputTokens:10,cachedInputTokens:0,outputTokens:10},requestId:null};}};
+    const input=(uid:string)=>({userId:uid,operationId:crypto.randomUUID(),jobType:'news_ranking' as const,key:'fixture',instructions:'fixture',context:'{}',schema:{},
+      limits:{maxInputTokens:2048,maxOutputTokens:128,monthlyBudgetNanodollars:10000000n},now,parse:(v:unknown)=>v});
+    const a=runModelJob(f.runtime,provider,input(alice));await first;
+    let b:ReturnType<typeof runModelJob>|undefined;
+    try {
+      await assert.rejects(()=>runModelJob(f.runtime,provider,input(alice)),/PROVIDER_USER_CONCURRENCY_LIMIT/);
+      b=runModelJob(f.runtime,provider,input(bob));await second;
+      await assert.rejects(()=>runModelJob(f.runtime,provider,input(alice)),/PROVIDER_CONCURRENCY_LIMIT/);
+    }finally{release();await a;await b;}
+    assert.equal(calls,2);
+    await f.owner.query("UPDATE provider_resource_policies SET requests_per_minute=2 WHERE provider='openai'");
+    await assert.rejects(()=>runModelJob(f.runtime,provider,input(alice)),/PROVIDER_RATE_LIMIT/);assert.equal(calls,2);
+  }finally{await f.close();}
+});
+
+test('expired request slots never release the money held for unknown provider usage',async()=>{
+  const f=await localDatabase();try {
+    const uid=await createUser(f.owner,'880012');
+    await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',800000,100,1,1)");
+    let calls=0;
+    const provider:LanguageModel={model:LUNA_MODEL,generate:async()=>{calls++;return new Promise(()=>{});}};
+    const input=(at:Date)=>({userId:uid,operationId:crypto.randomUUID(),jobType:'news_ranking' as const,key:'fixture',instructions:'fixture',context:'{}',schema:{},
+      limits:{maxInputTokens:2048,maxOutputTokens:128,timeoutMs:5,monthlyBudgetNanodollars:10000000n},now:at,parse:(v:unknown)=>v});
+    await assert.rejects(()=>runModelJob(f.runtime,provider,input(now)),/MODEL_TIMEOUT/);
+    await assert.rejects(()=>runModelJob(f.runtime,provider,input(new Date(+now+120000))),/PROVIDER_ACCOUNT_BUDGET_EXCEEDED/);
+    assert.equal(calls,1);
+    assert.equal(Number((await f.owner.query("SELECT held_nanodollars FROM provider_usage_months WHERE provider='openai'")).rows[0]!.held_nanodollars),665600);
+  }finally{await f.close();}
 });

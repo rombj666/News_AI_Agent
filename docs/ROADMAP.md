@@ -1,5 +1,113 @@
 # Roadmap and current status
 
+## M1.2.5 — Cloudflare and Neon readiness (2026-11-18)
+
+Safe local preparation completed; production readiness remains **not established**.
+Node 22.23.3: TypeScript, **283 offline tests**, foundation, quality, digest,
+scheduler and Telegram demos passed. Both configs passed Wrangler dry-run builds;
+the installed Cloudflare workerd processed HTTP gates and RSS/Brave/metadata/
+quality/AI fixtures with zero external requests. Scheduled-handler injection was
+tested; live Cron and Neon WebSocket traffic were not. No test file/dependency added.
+
+Readiness checks 0012/0013 schema, grants, forced RLS and accounting triggers.
+Grant scripts revoke PUBLIC schema CREATE. Populated upgrade coverage now includes
+0013 without changing old dates or holds. No migration file was modified. An
+independent staging candidate has no routes, cron, AI, publisher approvals or
+secrets; nothing was deployed.
+
+Real Neon migrations, multi-session concurrency, cloud CPU/memory/connections,
+monitoring and rollback remain unverified without approved isolated resources.
+Worker HTML stays disabled without equivalent DNS/TLS protections. Pilot inbox/
+tick lifetime is not hard-bounded across all configured users; changes to that
+deferred Telegram path need separate authorization. No production/secret access,
+paid calls, publisher fetches or actual Telegram operations occurred. See
+[results, changed files and staging prerequisites](M1_2_5_PRODUCTION_READINESS.md).
+Website/Mobile API and Authentication work has not started.
+
+## M1.2.6 — publisher publication dates (2026-11-18)
+
+Approach B implemented and verified locally. Publisher/feed publication evidence
+is bound to the exact article URL and requires an explicit timezone within the
+unchanged 24-hour window. Unverified page-age hints cannot use the legacy opt-in
+to enter quality/ranking/digest. Valid verification preserves provenance and
+deduplication; no full article bodies are stored.
+
+HTML access is opt-in with an expiring commercial/cache approval per exact
+origin, robots checks, DNS-pinned public addresses/TLS, no redirects, byte/time
+limits and shared request admission. No real origin was approved or fetched in
+this task. Workers skip HTML unless an equivalent safe transport is supplied;
+saved configured RSS matches remain available without it.
+
+Validation: `npm run check`, all **279 tests** (zero failures/skips), foundation,
+quality, digest, scheduler and Telegram offline demos passed. No new automated
+test file was created. Mocked Brave eligibility improved from 0/3 to 2/3; the
+third publication value is timezone-free. The saved real dataset remains 0/3
+eligible: `abc7.com`, `content-technology.com` and `thehill.com` had no source
+approval supplied and were skipped without network requests.
+
+Migration 0013 and grants were exercised only in isolated local databases.
+No paid API requests, production access, deployment or actual Telegram operation
+occurred. Live publisher coverage, commercial terms and Worker egress require
+separate review. Subsequent M1.2.5 results are recorded above. See [implementation and limits](PUBLISHER_DATES.md).
+
+## M1.2 — backend reliability (2026-11-18)
+
+M1.2.1–M1.2.4 implemented and verified locally, excluding Telegram-specific work.
+User-approved Approach A preserved strict Brave publication-date filtering and
+retained weak/crawl metadata. Subsequent Approach B work is recorded under
+M1.2.6 above.
+
+Changes include a bounded recent quality working set, immutable evidence pinned
+to ranking/digest jobs, interrupted-work recovery without paid retries,
+channel-neutral UUID background services, and operator-configured provider-wide
+budget, rate and concurrency admission. Migration 0012 is additive and was run
+only in isolated local databases. No account policy or spending allowance was
+selected for live use; the new background service fails closed without policies.
+
+Final validation: `npm run check`, all **267 tests** (zero failures/skips),
+`npm run demo`, `demo:quality`, `demo:digest`, `demo:scheduler` and `demo:telegram`
+passed on Node 22.23.3/npm 10.9.9. Seventeen regression cases were added to
+existing test files; no new automated test file was created. Populated legacy
+ledger upgrade, preserved reservations, 2,100-article archive growth, evidence
+versioning, UUID isolation, admission concurrency and safe replay were checked.
+
+No new paid provider requests, real Telegram operations, production data access,
+remote migrations or deployments occurred. Production Neon/multi-connection
+concurrency, Cloudflare capacity and live post-change provider behavior remain
+**Not Verified**. Legacy rankings cannot retroactively recover overwritten
+evidence; snapshot retention and approved operator policies need rollout review.
+See the [complete implementation and file-by-file report](M1_2_BACKEND_RELIABILITY.md).
+
+## M1.1 — reproducible build and testing baseline (2026-11-18)
+
+Complete locally on macOS arm64 with Node 22.23.3 and npm 10.9.9. The declared
+minimum remains Node 22.12.0; `.nvmrc` selects the verified runtime. See the
+[offline baseline commands](SETUP.md#reproducible-offline-baseline-m11).
+
+- `npm ci`: passed using the existing version-3 lockfile; package manifests and
+  locked dependency versions were unchanged. All declared dependencies resolved.
+  npm also listed `@img/sharp-wasm32`, `@emnapi/runtime`, and `tslib` as extraneous
+  transitive artifacts; these did not block installation, checking, or tests.
+- `npm run check`: passed (`tsc --noEmit`); no separate build script exists.
+- `npm test`: 250 passed, zero failures, skips, or cancellations.
+- `npm run demo`: passed; preference confirmation, owner-scoped archived history,
+  and synthetic USD 0.000440 cost output were verified with mocks.
+
+The initial shell selected unsupported Node 18.20.8. Validation explicitly used
+the installed Node 22 runtime in a cleared environment. Sandbox npm-registry DNS
+and `tsx` IPC restrictions required permission to install/run the existing
+commands. Neither restriction required application changes. No source-code
+fixes or new automated test files were needed.
+
+Tests used isolated PGlite databases, including local-only migration checks,
+mocked providers, and the existing fetch guard. No `.env` credentials were
+loaded, production resources or databases modified, remote migrations run,
+provider calls made, or deployment performed. This establishes the local
+baseline only; production readiness is not established by these checks.
+The subsequently authorized M1.2 implementation is recorded above.
+
+## Earlier implementation status
+
 2026-09-30 NEWS-NOW production follow-up: explicit `telegram:set-commands` operator
 script, new-inbox-only transport acknowledgement, and field-only scheduling/Brave
 configuration diagnostics implemented locally. Heavy work remains on minute cron;

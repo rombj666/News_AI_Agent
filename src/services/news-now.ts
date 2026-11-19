@@ -10,6 +10,7 @@ import { requestHash,type ModelLimits } from '../ai/metered.js';
 import { ModelError } from '../ai/openai.js';
 import { generateDigest,readDigest } from '../digest/service.js';
 import type { Digest } from '../digest/types.js';
+import type { PublicationVerificationOptions } from '../retrieval/publisher-access.js';
 
 export class NewsNowError extends ModelError {
   constructor(code:string,public readonly stage:'retrieval'|'generation'){super(code);}
@@ -18,7 +19,7 @@ export interface NewsNowRequest {userId:string;operationId:string;text:string;qu
 export type NewsNowHandler=(request:NewsNowRequest)=>Promise<Digest|null>;
 export type NewsNowDeps={db:Database;collector:Database;quality:Database;model:LanguageModel;
   brave:NewsRetriever;braveLimits:CollectionLimits;rss:CollectionSource[];
-  rankingLimits:ModelLimits;digestLimits:ModelLimits;clock?:Clock};
+  rankingLimits:ModelLimits;digestLimits:ModelLimits;clock?:Clock;publicationVerification?:PublicationVerificationOptions};
 const tokens=(value:string)=>value.toLowerCase().replace(/artificial intelligence/g,'ai').replace(/technology/g,'tech')
   .replace(/\bunited states(?: of america)?\b|\bamerican\b|\bu\.s\.(?:a\.)?/g,'usa').replace(/\bmalaysian\b/g,'malaysia')
   .match(/[\p{L}\p{N}]+/gu)??[];
@@ -60,13 +61,16 @@ export function createNewsNow(deps:NewsNowDeps):NewsNowHandler {
       'UPDATE news_now_runs SET status=$3,failure_stage=$4,failure_code=$5,digest_id=$6,completed_at=$7 WHERE user_id=$1 AND id=$2',
       [userId,operationId,status,stage,code,digestId,(deps.clock??systemClock).now().toISOString()]));
     let stage:'retrieval'|'generation'='retrieval';
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(new ModelError('BACKEND_DEADLINE_EXCEEDED')),8*60000);
+    const signal=controller.signal;
     try {
       // Private query/provenance/usage belong to the requesting user. Never put
       // this query in the shared scheduled collection cache.
       let run;
       try {run=await collectNews(deps.collector,deps.brave,{runId:await childId(operationId,'brave'),userId,
         query:plan.query,category:'interactive-news',since:new Date(+now-plan.windowHours*3600000),limit:10},
-        {limits:deps.braveLimits,...(deps.clock?{clock:deps.clock}:{})});}
+        {limits:deps.braveLimits,signal,...(deps.clock?{clock:deps.clock}:{}),...(deps.publicationVerification?{publicationVerification:deps.publicationVerification}:{})});}
       catch(error) {throw new NewsNowError(error instanceof Error&&error.message==='COLLECTION_ALLOWANCE_EXCEEDED'
         ?'BRAVE_BUDGET_EXCEEDED':'BRAVE_COLLECTION_FAILED','retrieval');}
       if(run.status==='running')throw new NewsNowError('BRAVE_ALREADY_ATTEMPTED','retrieval');
@@ -74,14 +78,15 @@ export function createNewsNow(deps:NewsNowDeps):NewsNowHandler {
         const code=run.failures[0]?.code??'RESPONSE_INVALID';
         throw new NewsNowError(/^[A-Z0-9_]{1,60}$/.test(code)?`BRAVE_${code}`:'BRAVE_RESPONSE_INVALID','retrieval');
       }
-      await sharedCollection(deps.collector,deps.rss,now,undefined,deps.clock);
+      await sharedCollection(deps.collector,deps.rss,now,signal,deps.clock);
+      signal.throwIfAborted();
       const ids=await asUser(deps.db,userId,tx=>tx.query<{article_id:string}>(
         'SELECT article_id FROM article_retrievals WHERE run_id=$1',[run.id]));
       const retrieved=new Set(ids.rows.map(r=>r.article_id));
       const preferred=Object.entries(profile.document.topics).filter(([,priority])=>priority>0).map(([name])=>tokens(name));
-      // Brave supplies page-age timestamps, not publisher-verified dates. Permit
-      // those explicitly for live requests only; undated/future results stay out.
-      const qualityOptions={allowPageAge:true,windowHours:plan.windowHours};
+      // Only matched publisher/feed publication evidence may make Brave inputs
+      // eligible. Neither legacy page-age options nor fetch times can bypass it.
+      const qualityOptions={allowPageAge:false,windowHours:plan.windowHours};
       const quality=await refreshQuality(deps.quality,now,qualityOptions);
       quality.candidates=quality.candidates.filter(candidate=>{
         const content=new Set(tokens(candidate.title+' '+candidate.representative.description));
@@ -93,18 +98,18 @@ export function createNewsNow(deps:NewsNowDeps):NewsNowHandler {
       stage='generation';
       quality.candidates=fitRankingCandidates(quality.candidates,profile.document,deps.rankingLimits,request.question?3:12,plan.query);
       const rankingId=await childId(operationId,'ranking');
-      await rankStories(deps.db,deps.model,userId,rankingId,quality,{...deps.rankingLimits,budgetScope:'job_type'},now,
-        {quality:qualityOptions,requestTopic:plan.query});
+      await rankStories(deps.db,deps.model,userId,rankingId,quality,{...deps.rankingLimits,budgetScope:'job_type'},(deps.clock??systemClock).now(),
+        {quality:qualityOptions,requestTopic:plan.query,signal});
       const result=await generateDigest(deps.db,deps.model,{userId,operationId,rankingOperationIds:[rankingId],
         periodStart:new Date(+now-plan.windowHours*3600000),periodEnd:now,type:request.question?'quick':profile.document.digestLength,
         ...qualityOptions,force:true,purpose:request.question?'current_question':'news_now'},
-        {...deps.digestLimits,budgetScope:'job_type'},{},now);
+        {...deps.digestLimits,budgetScope:'job_type'},{},(deps.clock??systemClock).now(),signal);
       await update(result.digest?'completed':'no_fresh',null,null,result.digest?.id??null);
       return result.digest;
     }catch(error) {
       const code=error instanceof ModelError&&/^[A-Z0-9_]{1,80}$/.test(error.code)?error.code:'NEWS_PIPELINE_FAILED';
       await update('failed',stage,code,null);
       throw new NewsNowError(code,stage);
-    }
+    }finally{clearTimeout(timer);}
   };
 }

@@ -7,6 +7,7 @@ import { parseDate } from './normalize.js';
 const resultSchema = z.object({
   title: z.string().min(1), url: z.string().min(1), description: z.string().nullable().optional(),
   age: z.string().nullable().optional(), page_age: z.string().nullable().optional(),
+  page_fetched: z.string().nullable().optional(), fetched_content_timestamp: z.number().int().nonnegative().nullable().optional(),
   profile: z.object({ name: z.string().optional(), long_name: z.string().nullable().optional() }).nullable().optional(),
   extra_snippets: z.array(z.string()).nullable().optional(),
 });
@@ -45,7 +46,12 @@ export class BraveRetriever implements NewsRetriever {
       catch { batch.failures.push({ code: 'INVALID_BRAVE_URL', index }); return; }
       batch.items.push({ url: item.url, title: item.title, source, publishedAt, fetchedAt,
         excerpt: item.description ?? '', contentKind: 'snippet', dateKind: publishedAt ? 'page_age' : 'unknown',
-        rawMetadata: { page_age: item.page_age ?? null, age: item.age ?? null, extra_snippets: item.extra_snippets?.slice(0, 5) ?? [] },
+        // Preserve provider hints for later publisher-side verification. Neither
+        // relative age nor crawl time is a substitute for publication time.
+        rawMetadata: { page_age: item.page_age ?? null, age: item.age ?? null,
+          page_fetched: item.page_fetched ?? null, fetched_content_timestamp: item.fetched_content_timestamp ?? null,
+          date_status: publishedAt ? 'provider_page_age' : item.page_age ? 'unusable_page_age' : 'missing_page_age',
+          extra_snippets: item.extra_snippets?.slice(0, 5) ?? [] },
       });
     });
     return batch;

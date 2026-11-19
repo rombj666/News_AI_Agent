@@ -1,5 +1,22 @@
 # Decisions and verified references
 
+## M1.2.5 — local verification and staging gates (2026-11-18)
+
+- Use a closed independent staging Wrangler config; do not inherit production
+  secrets, routes, cron, provider approvals or paid allowances. Cloud creation,
+  secret writes and deployment require explicit resource/cost authorization.
+- Probe schema/grants/forced RLS/accounting triggers at readiness; revoke PUBLIC
+  schema CREATE in grant scripts. Existing migration SQL remains unchanged.
+- Actual installed workerd plus offline fixtures supplements Node TypeScript/
+  PGlite checks. It does not establish real Neon concurrency or cloud capacity.
+- Keep Worker HTML date verification disabled: equivalent DNS pinning with
+  original-host TLS has not been established with reviewed Worker APIs. RSS
+  evidence remains supported; freshness/model/prompt decisions are unchanged.
+- Whole pilot inbox/tick lifetime can exceed Cron bounds across users. Fixing
+  that deferred channel path needs separate scope approval before multi-user
+  rollout. No Telegram-specific implementation changed.
+- See [results, references, blockers and staging runbook](M1_2_5_PRODUCTION_READINESS.md).
+
 ## Milestone 7 local scheduling decisions
 
 - User explicitly reassigned Milestone 7 to local scheduled pipeline and Telegram
@@ -58,3 +75,44 @@ force and a new operation ID. Unknown running attempts block even force pending
 billing reconciliation. Zero-story requests make no model call and save no digest.
 Offline mocks cover failures and produce a $0 demo. A separate live gate permits
 one small NORMAL digest; it has not been run. No Telegram/Milestone 6 work.
+
+## 2026-11-18 — M1.2 backend reliability
+
+- User approved Approach A: retain Brave date/crawl hints but do not assign a
+  timezone, turn relative age into a timestamp, use crawl time as publication, or
+  weaken the default 24-hour publication rule. Publisher corroboration is deferred.
+  [Brave field semantics](https://api-dashboard.search.brave.com/api-reference/news/news_search/get).
+- Bound database quality selection to recent eligible records and stable newest
+  ordering. Retain archive data, and preserve immutable evidence for new ranking
+  and digest jobs using additive migration 0012. Legacy jobs cannot retroactively
+  recover evidence versions that the old implementation overwrote.
+- Resume only safe orchestration with stable child IDs. Expired attempted
+  generation becomes uncertain and is never automatically billed again. Deadline
+  expiry is separate from monetary reconciliation; unknown holds are retained.
+- Add database-enforced provider admission with operator-owned policies. Seed no
+  spending allowances, request rates or commercial quotas. New channel-neutral
+  background processing requires policy configuration; existing pilot budgets
+  remain compatible. No policy was configured on a live account/database.
+- Keep Telegram adapters, allowlists, user mappings, delivery and webhook recovery
+  outside scope. Future web/mobile callers use internal UUIDs and the new internal
+  background service; no authentication, frontend, queue or public route is added.
+
+## 2026-11-18 — M1.2.6 publisher dates (Approach B)
+
+- Publisher/feed `datePublished` or Open Graph publication evidence must match
+  the exact canonical article and have a usable explicit timezone within 24 hours.
+  Modification, crawl, relative and timezone-free hints never become publication
+  dates. Legacy page-age opt-in remains parseable but no longer admits weak dates.
+- Use existing saved enabled public RSS evidence before any publisher request.
+  HTML access requires explicit, expiring commercial/cache permission and robots
+  allowance. No publisher is approved by default; robots alone is not a license.
+- Use bounded head-only metadata, no rendering or full-article extraction,
+  DNS-checked public IP pinning, original-host TLS and no redirects/cookies/keys.
+  Node has a concrete adapter; Workers skip HTML until an equivalent safe adapter
+  is certified. Do not replace that boundary with ordinary fetch.
+- Use additive migration 0013, shared fenced proofs and conservative application-
+  wide metadata request caps. Preserve date provenance and existing paid-provider
+  accounting. Do not persist HTML or copy feed query tokens into public proof.
+- Verify with existing test files, mocks and isolated databases. Real publishers
+  without supplied approval stay excluded. See PUBLISHER_DATES.md for exact limits
+  and the distinction between mocked recovery and unchanged real-data coverage.

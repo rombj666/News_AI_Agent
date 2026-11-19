@@ -1,5 +1,52 @@
 # Database
 
+## M1.2.5 readiness and rollout
+
+Readiness checks 0012/0013 schema, required grants, forced RLS, restricted schema
+creation and enabled accounting triggers without data mutation. Grant scripts
+revoke CREATE on public from PUBLIC; request roles must also lack direct/inherited
+CREATE and elevated ownership. No migration was edited/run remotely. Populated
+0011→0012→0013 and checksum replay passed in PGlite; real Neon multi-session
+verification remains gated. See [staging procedure](M1_2_5_PRODUCTION_READINESS.md).
+
+## Migration 0013: publisher date verification
+
+Adds optional publication provenance on shared articles, a fenced shared date-
+proof cache and bounded metadata-request admission. Stores date/source evidence
+and fixed exclusion codes only; no HTML, article bodies or private queries.
+Only the collector can read/write the new coordination tables. Existing private
+run provenance, RLS and model/account budgets remain intact. No old date is
+backfilled or moved forward by the migration. Apply grants separately before
+updated ingestion code in any future approved rollout. See
+[publisher verification](PUBLISHER_DATES.md); no remote migration was run.
+
+## Migration 0012: backend reliability
+
+Adds immutable public quality snapshots, ranking-to-quality references and an
+index for bounded publication-window scans. Adds generation/retrieval deadlines
+and shared collection lease tokens. Telegram identity becomes nullable for future
+channel-neutral users; UUID ownership and existing composite foreign keys/RLS
+remain unchanged.
+
+Provider account counters, request slots and operator-only policy rows enforce
+admission across all users of the same database. A narrowly scoped security
+definer ledger trigger updates only these coordination tables, with a fixed
+search path and no public execute grant. Request roles cannot read or change
+policies/counters/slots. `provider_policy_enabled(text)` reveals presence only.
+Policy amounts are not seeded. Private ledger visibility still uses its original
+forced RLS; no request runs as a table owner. Historical Brave holds are copied
+from retrieval runs into matching ledger rows before counters are initialized.
+Usage deletion does not refund account spend. See
+[rollout and controls](M1_2_BACKEND_RELIABILITY.md#rollout-and-resource-policies).
+
+Only disposable local migrations were run for M1.2. Apply the migration using a
+privileged migration role with full-ledger visibility, then updated runtime grants,
+before updated code. `SET LOCAL row_security=off` makes a restricted migration
+fail rather than silently initialize filtered account totals; it does not bypass RLS.
+Do not run mixed old/new collector versions during rollout. Pre-migration unknown
+collection outcomes are not automatically rebilled; legacy ranking evidence has
+the compatibility limitation documented in the report.
+
 ## Migration 0007: local scheduling
 
 Adds a security-invoker `delivery_settings` view over confirmed preferences,

@@ -14,6 +14,8 @@ import { drainInbox,isNewsUpdate } from './inbox.js';
 import type { Fetcher } from '../retrieval/http.js';
 import { configuredNewsNow,newsNowConfig,validatedNewsNowConfig } from './news.js';
 import { NewsNowError } from '../services/news-now.js';
+import { publicationPolicies } from '../retrieval/publisher-access.js';
+import { databaseReadiness } from './readiness.js';
 
 const workerFetch:Fetcher=(url,init)=>globalThis.fetch(url,init);
 export function productionDatabases(config:ReturnType<typeof productionConfig>) {
@@ -26,7 +28,7 @@ export function productionSchedulingConfig(env:ProductionEnv,config:ReturnType<t
   const schedule=schedulingConfig({...env,RUN_LIVE_SCHEDULED_PIPELINE:'YES'});
   const brave=schedule.braveQuery?liveRetrievalConfig({...env,RUN_LIVE_RETRIEVAL:'YES',
     LIVE_RSS_SOURCE_ID:config.sources[0]!.id,LIVE_BRAVE_QUERY:schedule.braveQuery}):null;
-  return {...schedule,brave};
+  return {...schedule,brave,publicationVerification:{policies:publicationPolicies(env)}};
 }
 export async function productionReady(env:ProductionEnv,databases=productionDatabases) {
   const config=productionConfig(env);
@@ -34,6 +36,9 @@ export async function productionReady(env:ProductionEnv,databases=productionData
   if(config.schedule)productionSchedulingConfig(env,config);
   const db=databases(config);
   try {
+    await databaseReadiness(db.runtime,'news_runtime');
+    await databaseReadiness(db.collector,'news_collector');
+    await databaseReadiness(db.quality,'news_quality');
     for(const [telegramId,userId] of config.identities)await asUser(db.runtime,userId,async tx=>{
       const row=await tx.query(`SELECT u.id FROM users u JOIN user_preferences p ON p.user_id=u.id
         WHERE u.id=$1 AND u.telegram_user_id=$2 AND u.status='active'`,[userId,telegramId]);
@@ -83,7 +88,8 @@ export async function productionTick(env:ProductionEnv,now=new Date(),deps={
     const sources:CollectionSource[]=config.sources.map(source=>({retriever:new RssRetriever(source),request:{source,category:source.category,limit:30}}));
     if(schedule.brave) {
       const brave=schedule.brave;
-      sources.push({retriever:new BraveRetriever(brave.braveKey),request:{query:brave.query,category:'scheduled-public',limit:10},limits:brave.limits});
+      sources.push({retriever:new BraveRetriever(brave.braveKey),request:{query:brave.query,category:'scheduled-public',limit:10},limits:brave.limits,
+        publicationVerification:schedule.publicationVerification});
     }
     for(const [telegramId,userId] of config.identities) {
       if(Date.now()>=deadline)break;
