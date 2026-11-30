@@ -5,8 +5,7 @@
   "buildCommand": "node build.mjs",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/:path*", "destination": "https://YOUR-RAILWAY-DOMAIN.up.railway.app/api/:path*" }
-  ],
+    { "source": "/api/:path*", "destination": "https://newsaiagent-production.up.railway.app/api/:path*" }  ],
   "headers": [
     {
       "source": "/api/:path*",
