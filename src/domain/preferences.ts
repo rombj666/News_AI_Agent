@@ -1,7 +1,6 @@
 import { z } from 'zod';
 
 export const uuidSchema = z.uuid();
-export const telegramIdSchema = z.string().regex(/^[1-9]\d{0,15}$/);
 const key = z.string().trim().min(1).max(80).regex(/^[\p{L}\p{N} _.-]+$/u);
 const priorities = z.record(key, z.number().int().min(0).max(5))
   .refine((value) => Object.keys(value).length <= 100, 'Too many preference entries');

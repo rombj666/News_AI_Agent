@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { createUser } from '../src/services/identity.js';
 import { decideProposal, proposePreferences, readPreferences } from '../src/services/preferences.js';
 import { createConversation, saveMessage, searchHistory } from '../src/services/history.js';
@@ -8,8 +8,8 @@ import { estimateLunaCost, formatUsd } from '../src/usage/pricing.js';
 
 const db = await localDatabase();
 try {
-  const alice = await createUser(db.owner, '10001');
-  const bob = await createUser(db.owner, '10002');
+  const alice = await createUser(db.owner);
+  const bob = await createUser(db.owner);
   const clock = { now: () => new Date('2026-09-17T01:00:00Z') };
   const before = await readPreferences(db.runtime, alice);
   const proposed = await proposePreferences(db.runtime, alice, { ...before.document, topics: { AI: 5 } }, clock);
@@ -33,7 +33,7 @@ try {
   });
   const summary = await userUsageSummary(db.runtime, alice, new Date('2026-09-01'), new Date('2026-10-01'));
   console.log('Synthetic cost estimate (not actual spend):', formatUsd(summary[0]!.knownCostNanodollars));
-console.log('Foundation demo completed. Live retrieval and Telegram use separate explicit commands.');
+console.log('Foundation demo completed. Live retrieval uses separate explicit commands.');
 } finally {
   await db.close();
 }

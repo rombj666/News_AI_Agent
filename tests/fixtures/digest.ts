@@ -1,4 +1,4 @@
-import type { localDatabase } from '../../scripts/local-db.js';
+import type { localDatabase } from '../../src/db/local.js';
 import { normalizeArticle } from '../../src/retrieval/normalize.js';
 import { persistArticle } from '../../src/retrieval/repository.js';
 import { refreshQuality } from '../../src/quality/service.js';
@@ -11,10 +11,11 @@ export const DIGEST_START = new Date('2026-09-23T00:00:00Z');
 export const DIGEST_END = new Date('2026-09-24T00:00:00Z');
 export const digestTestLimits = {monthlyBudgetNanodollars:1_000_000_000n,maxInputTokens:30000,maxOutputTokens:4000};
 export const digestFixtureModel: LanguageModel = {model:LUNA_MODEL,async generate(request) {
-  const input = JSON.parse(request.context) as {stories:{clusterId:string;headline:string;sources:{articleId:string;snippet:string}[]}[]};
+  const input = JSON.parse(request.context) as {reader?:boolean;stories:{clusterId:string;headline:string;sources:{articleId:string;snippet:string}[]}[]};
   return {text:JSON.stringify({items:input.stories.map(story => ({clusterId:story.clusterId,
     summary:story.sources[0]!.snippet,whyItMatters:'This fictional report may affect local planning; the available excerpt provides limited detail.',
-    evidence:[{articleId:story.sources[0]!.articleId,quote:story.sources[0]!.snippet}]}))}),
+    evidence:[{articleId:story.sources[0]!.articleId,quote:story.sources[0]!.snippet}],
+    ...(input.reader ? {keyPoints:[]} : {})}))}),
   usage:{inputTokens:100,cachedInputTokens:0,outputTokens:80},requestId:'resp_offline_fixture'};
 }};
 

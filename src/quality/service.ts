@@ -74,9 +74,10 @@ export async function refreshQuality(db: Database, now: Date, options: QualityOp
         await tx.query(`INSERT INTO article_cluster_members(cluster_id,article_id,match_kind,similarity) VALUES ($1,$2,$3,$4)`,
           [cluster.id,member.article.id,member.matchKind,member.similarity]);
       }
+      const candidate = quality.candidates.find(c=>c.clusterId===cluster.id);
       await tx.query(`INSERT INTO quality_snapshot_clusters(quality_run_id,cluster_id,document,candidate)
         VALUES($1,$2,$3::jsonb,$4::jsonb)`,[runId,cluster.id,JSON.stringify(cluster),
-        JSON.stringify(quality.candidates.find(c=>c.clusterId===cluster.id)??null)]);
+        candidate ? JSON.stringify(candidate) : null]);
     }
     return { runId, evaluatedAt: now.toISOString(), algorithmVersion: QUALITY_VERSION, ...quality };
   });

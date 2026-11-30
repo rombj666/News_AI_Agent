@@ -1,4 +1,4 @@
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { createUser } from '../src/services/identity.js';
 import { generateDigest } from '../src/digest/service.js';
 import { renderDigest } from '../src/digest/render.js';
@@ -6,7 +6,7 @@ import { DIGEST_NOW, DIGEST_START, DIGEST_END, digestTestLimits, digestFixtureMo
 
 const db = await localDatabase();
 try {
-  const userId = await createUser(db.owner,'990001');
+  const userId = await createUser(db.owner);
   const rankingId = await seedDigestRankings(db,userId);
   const result = await generateDigest(db.runtime,digestFixtureModel,{userId,operationId:crypto.randomUUID(),rankingOperationIds:[rankingId],
     periodStart:DIGEST_START,periodEnd:DIGEST_END},digestTestLimits,{},DIGEST_NOW);

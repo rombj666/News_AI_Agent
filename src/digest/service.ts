@@ -7,10 +7,11 @@ import { ModelError } from '../ai/openai.js';
 import { modelInputBound, modelLimitsSchema, requestHash, runModelJob, type ModelLimits } from '../ai/metered.js';
 import { digestConfigSchema, digestTypeSchema, type DigestOptions } from './config.js';
 import { loadRankedStories } from './ranked-stories.js';
-import { selectDigestStories } from './selection.js';
-import { digestInstructions, digestResponseSchema, parseDigestOutput } from './schema.js';
+import { selectDigestStories, type StoryFeedback } from './selection.js';
+import { digestInstructions, digestResponseSchema, parseDigestOutput, readerDigestInstructions, sourceSupportsQuote } from './schema.js';
 import type { Digest, DigestItem } from './types.js';
 import { recoverGeneration } from '../jobs/recovery.js';
+import { hasSupportedNumbers } from './grounding.js';
 
 const requestSchema = z.object({
   userId:uuidSchema, operationId:uuidSchema, rankingOperationIds:z.array(uuidSchema).max(10),
@@ -18,6 +19,7 @@ const requestSchema = z.object({
   force:z.boolean().default(false),
   windowHours:z.number().int().min(1).max(168).default(24),allowPageAge:z.boolean().default(false),
   purpose:z.enum(['scheduled','news_now','current_question']).default('scheduled'),
+  reader:z.boolean().default(false),
 }).strict();
 export type DigestRequest = z.input<typeof requestSchema>;
 type DigestRow = {id:string;status:string;document:Digest|null;revision:number;purpose:string};
@@ -45,6 +47,7 @@ export async function generateDigest(db: Database, model: LanguageModel, raw: Di
     return {document:preferencesSchema.parse(row.document),version:row.version};
   });
   const type = request.type ?? profile.document.digestLength;
+  const instructions = request.reader ? readerDigestInstructions : digestInstructions;
   const periodParams = [userId,periodStart.toISOString(),periodEnd.toISOString(),type];
   const latest = async (tx: Queryable) => (await tx.query<DigestRow>(`SELECT id,status,document,revision,purpose FROM digests
     WHERE user_id=$1 AND period_start=$2 AND period_end=$3 AND digest_type=$4 ORDER BY revision DESC LIMIT 1`,periodParams)).rows[0];
@@ -53,28 +56,44 @@ export async function generateDigest(db: Database, model: LanguageModel, raw: Di
   if (previous && (previous.status === 'running' || (!request.force&&previous.purpose===request.purpose))) throw new ModelError('DIGEST_ALREADY_ATTEMPTED');
 
   const ranked = await loadRankedStories(db,userId,request.rankingOperationIds,now,periodStart,periodEnd,{windowHours:request.windowHours,allowPageAge:request.allowPageAge});
-  let selected = selectDigestStories(ranked,profile.document,type,config).map(story => ({...story,
+  const feedback = ranked.length ? await asUser(db,userId,async tx => {
+    const {rows} = await tx.query<StoryFeedback>(`SELECT COALESCE(i.story_cluster_id,i.search_article_id) AS cluster_id,f.direction,
+      COALESCE(i.metadata->'topics','[]'::jsonb) AS topics,COALESCE(i.metadata->'entities','[]'::jsonb) AS entities
+      FROM user_feedback f JOIN digest_items i
+        ON i.user_id=f.user_id AND i.digest_id=f.digest_id AND i.position=f.story_position
+      WHERE f.user_id=$1 AND f.updated_at >= $2 AND f.updated_at <= $3
+      ORDER BY f.updated_at DESC,f.digest_id,f.story_position LIMIT 30`,
+      [userId,new Date(+now-30*86400000).toISOString(),now.toISOString()]);
+    const seen = new Set<string>();
+    return rows.filter(row=>{
+      if(seen.has(row.cluster_id))return false;
+      seen.add(row.cluster_id);
+      return true;
+    });
+  }) : [];
+  const eligible = selectDigestStories(ranked,profile.document,type,config,feedback);
+  let selected = eligible.map(story => ({...story,
     headline:story.headline.slice(0,500),sources:story.sources.slice(0,config.maxSourcesPerStory)
       .map(source => ({...source,snippet:source.snippet.slice(0,config.snippetCharacters)}))}));
   const contextFor = () => JSON.stringify({language:profile.document.language,writingStyle:profile.document.writingStyle,
-    digestType:type,length:config.lengths[type],stories:selected.map(s => ({clusterId:s.classification.clusterId,
+    digestType:type,length:config.lengths[type],...(request.reader ? {reader:true} : {}),stories:selected.map(s => ({clusterId:s.classification.clusterId,
       headline:s.headline,classification:s.classification,sources:s.sources.map(({articleId,name,snippet,contentKind}) => ({articleId,name,snippet,contentKind}))}))});
   // Reduce the lowest-priority tail before calling the model; never retry a billed
   // response merely to fill the target count. Selection already applied priorities.
   let context = contextFor();
-  let schema = z.toJSONSchema(digestResponseSchema(config,type,Math.max(1,selected.length))) as Record<string,unknown>;
-  while (selected.length && modelInputBound(digestInstructions,context,schema) > limits.maxInputTokens) {
+  let schema = z.toJSONSchema(digestResponseSchema(config,type,Math.max(1,selected.length),request.reader)) as Record<string,unknown>;
+  while (selected.length && modelInputBound(instructions,context,schema) > limits.maxInputTokens) {
     selected = selected.slice(0,-1); context = contextFor();
-    schema = z.toJSONSchema(digestResponseSchema(config,type,Math.max(1,selected.length))) as Record<string,unknown>;
+    schema = z.toJSONSchema(digestResponseSchema(config,type,Math.max(1,selected.length),request.reader)) as Record<string,unknown>;
   }
   if (!selected.length) {
-    if (ranked.length && selectDigestStories(ranked,profile.document,type,config).length) throw new ModelError('INPUT_TOKEN_LIMIT');
+    if (eligible.length) throw new ModelError('INPUT_TOKEN_LIMIT');
     return {digest:null,replayed:false,reason:'NO_ELIGIBLE_RANKED_STORIES'};
   }
   const key = await requestHash({periodParams,version:profile.version,context,config,force:request.force});
   let document: Digest | null = null;
   const result = await runModelJob(db,model,{userId,operationId,jobType:'news_digest',key,context,schema,
-    instructions:digestInstructions,limits,now,...(signal?{signal}:{}),parse:value => parseDigestOutput(value,selected,config,type),
+    instructions,limits,now,...(signal?{signal}:{}),parse:value => parseDigestOutput(value,selected,config,type,request.reader),
     async reserve(tx) {
       const current = (await tx.query<{version:number}>(`SELECT p.version FROM user_preferences p JOIN users u ON u.id=p.user_id
         WHERE p.user_id=$1 AND u.status='active' FOR UPDATE OF p`,[userId])).rows[0];
@@ -94,10 +113,20 @@ export async function generateDigest(db: Database, model: LanguageModel, raw: Di
       let position = 0;
       for (const story of selected) {
         const c = story.classification, generated = output.items.find(item => item.clusterId === c.clusterId)!;
+        const facts = [story.headline,...story.sources.map(source=>source.snippet)];
+        const evidence = request.reader ? generated.evidence.filter(quote=>sourceSupportsQuote(story,quote)) : generated.evidence;
+        const summaryFromSource = request.reader && (!evidence.length || !hasSupportedNumbers(generated.summary,facts));
+        const summary = summaryFromSource ? (story.sources[0]?.snippet || story.headline).slice(0,config.lengths[type].summaryCharacters) : generated.summary;
+        const whyItMatters = request.reader && (!evidence.length || !hasSupportedNumbers(generated.whyItMatters,facts)) ? '' : generated.whyItMatters;
+        const keyPoints = generated.keyPoints?.filter(point=>sourceSupportsQuote(story,point) &&
+          hasSupportedNumbers(point.text,[point.quote])) ?? [];
         const item: DigestItem = {clusterId:c.clusterId,rankingOperationId:story.rankingOperationId,headline:story.headline,
-          summary:generated.summary,whyItMatters:generated.whyItMatters,primaryCategory:c.primaryCategory,region:c.region,
+          summary,whyItMatters,primaryCategory:c.primaryCategory,region:c.region,
           importanceScore:c.importanceScore,relevanceScore:c.userRelevanceScore,entities:c.entities,topics:c.topics,
-          sources:story.sources.map(({snippet:_,...source}) => source),evidenceArticleIds:[...new Set(generated.evidence.map(e => e.articleId))]};
+          sources:story.sources.map(({snippet:_,...source}) => source),
+          evidenceArticleIds:[...new Set([...evidence,...keyPoints].map(e => e.articleId))],
+          ...(keyPoints.length ? {keyPoints:keyPoints.map(point=>point.text)} : {}),
+          ...(summaryFromSource ? {summaryFromSource:true} : {})};
         let section = sections.find(section => section.name === story.section);
         if (!section) { section = {name:story.section,items:[]}; sections.push(section); }
         section.items.push(item);

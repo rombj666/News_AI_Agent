@@ -17,10 +17,11 @@ const requestSchema = z.object({
   query: z.string().trim().max(400).default(''), category: z.string().trim().min(1).max(80),
   since: z.date(), limit: z.number().int().min(1).max(100).default(50),
   source: rssSourceSchema.optional(), blockedDomains: z.array(z.string().max(253)).max(100).default([]),
+  searchIndex:z.enum(['headline','archive-news']).optional(),
 }).strict();
 export type CollectionRequest = z.input<typeof requestSchema>;
 export type CollectionLimits = {
-  braveCostPerRequest: bigint; pricingVersion: string; monthlyBudget: bigint; dailyRequests: number;
+  braveCostPerRequest: bigint; pricingVersion: string; monthlyBudget: bigint | null; dailyRequests: number | null;
 };
 export type RunRecord = {
   id: string; provider: 'rss' | 'brave'; user_id: string | null; query: string; category: string;
@@ -33,9 +34,10 @@ export type RunRecord = {
 };
 
 function validateLimits(limits: CollectionLimits) {
-  if (limits.braveCostPerRequest <= 0n || limits.monthlyBudget < 0n
-    || limits.monthlyBudget > 9_223_372_036_854_775_807n || limits.braveCostPerRequest > limits.monthlyBudget
-    || !Number.isSafeInteger(limits.dailyRequests) || limits.dailyRequests < 1
+  const maxBigInt = 9_223_372_036_854_775_807n;
+  if (limits.braveCostPerRequest <= 0n || limits.braveCostPerRequest > maxBigInt
+    || (limits.monthlyBudget !== null && (limits.monthlyBudget > maxBigInt || limits.braveCostPerRequest > limits.monthlyBudget))
+    || (limits.dailyRequests !== null && (!Number.isSafeInteger(limits.dailyRequests) || limits.dailyRequests < 1))
     || !limits.pricingVersion || limits.pricingVersion.length > 120) throw new Error('Invalid Brave collection limits');
 }
 
@@ -51,7 +53,7 @@ export async function collectNews(
   const clock = options.clock ?? systemClock;
   const started = clock.now();
   if (request.since > started) throw new Error('Future collection window');
-  if (retriever.provider === 'rss' && (!request.source?.enabled || request.query)) throw new Error('Enabled source and empty query required for RSS');
+  if (retriever.provider === 'rss' && (!request.source?.enabled || request.query || request.searchIndex)) throw new Error('Enabled source and empty query required for RSS');
   if (retriever.provider === 'rss' && (retriever.source?.id !== request.source?.id || retriever.source?.url !== request.source?.url)) throw new Error('RSS source does not match adapter');
   if (retriever.provider === 'brave' && (request.source || !request.query || request.limit > 50 || request.query.split(/\s+/).length > 50)) throw new Error('Invalid Brave request');
   const limits = options.limits;
@@ -84,7 +86,7 @@ export async function collectNews(
     // Validators only apply to the same selection. A wider time window or a
     // changed blocklist must re-read the feed to recover previously filtered items.
     const cache = storedCache?.cache_key === requestKey ? storedCache : null;
-    if (limits && retriever.provider === 'brave') {
+    if (limits && retriever.provider === 'brave' && (limits.monthlyBudget !== null || limits.dailyRequests !== null)) {
       const month = new Date(Date.UTC(started.getUTCFullYear(), started.getUTCMonth(), 1)).toISOString();
       const nextMonth = new Date(Date.UTC(started.getUTCFullYear(), started.getUTCMonth() + 1, 1)).toISOString();
       const day = started.toISOString().slice(0, 10) + 'T00:00:00Z';
@@ -96,7 +98,8 @@ export async function collectNews(
          FROM retrieval_runs WHERE provider = 'brave'`, [month, nextMonth, day, dayEnd],
       );
       const total = totals.rows[0]!;
-      if (BigInt(total.held) + limits.braveCostPerRequest > limits.monthlyBudget || total.daily >= limits.dailyRequests) {
+      if ((limits.monthlyBudget !== null && BigInt(total.held) + limits.braveCostPerRequest > limits.monthlyBudget) ||
+        (limits.dailyRequests !== null && total.daily >= limits.dailyRequests)) {
         throw new Error('COLLECTION_ALLOWANCE_EXCEEDED');
       }
     }
@@ -130,6 +133,7 @@ export async function collectNews(
   const signal = AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])]);
   try {
     batch = await untilAborted(()=>retriever.collect({ query: request.query, since: request.since, limit: request.limit, signal,
+      ...(request.searchIndex ? {searchIndex:request.searchIndex} : {}),
       ...(prepared.cache?.etag ? { etag: prepared.cache.etag } : {}),
       ...(prepared.cache?.last_modified ? { lastModified: prepared.cache.last_modified } : {}),
     }),signal);
@@ -146,7 +150,7 @@ export async function collectNews(
           article={...await normalizeArticle({...candidate,publishedAt:verified.publishedAt,dateKind:verified.dateKind,rawMetadata:verified.rawMetadata}),
             ...(verified.publicationProvenance?{publicationProvenance:verified.publicationProvenance}:{})};
         }
-        else if(request.source){const proof=rssPublication(article,request.source.url,clock.now(),request.source.id);if(proof)article.publicationProvenance=proof;}
+        else if(request.source){const proof=rssPublication(article,request.source.url,clock.now(),request.source.id,+request.since);if(proof)article.publicationProvenance=proof;}
         const published = article.publishedAt ? Date.parse(article.publishedAt) : null;
         if (published !== null && (published < request.since.getTime() || published > Date.parse(article.fetchedAt) + 300_000)) {
           filtered++; continue;

@@ -14,8 +14,8 @@ const optionsDefault:PublicationVerificationOptions={policies:[]};
 
 const sourceReference=(value:string)=>{const url=new URL(value);return url.origin+url.pathname;};
 
-export function rssPublication(article:NormalizedArticle,sourceUrl:string,now:Date,sourceId?:string):PublicationEvidence|null {
-  const value=article.rawMetadata.published,publishedAt=publicationTime(value,now);
+export function rssPublication(article:NormalizedArticle,sourceUrl:string,now:Date,sourceId?:string,earliest?:number):PublicationEvidence|null {
+  const value=article.rawMetadata.published,publishedAt=publicationTime(value,now,earliest);
   if(!publishedAt||publishedAt!==article.publishedAt)return null;
   return {method:'rss',sourceUrl:sourceReference(sourceUrl),articleUrl:article.canonicalUrl,field:'published',value:String(value),publishedAt,verifiedAt:now.toISOString(),...(sourceId?{sourceId}:{})};
 }

@@ -1,20 +1,23 @@
-# News AI Agent implementation
+# AI 助手工作守则（News AI Agent）
 
-Canonical project directory: `C:\Users\rombj\Downloads\News_AI_Agent`. The user requested all subsequent edits and commands here on 17 September 2026. Do not recreate the application in the old ChatGPT project mirror.
+项目目录：`C:\Users\rombj\Downloads\News_AI_Agent`。开始前先读 `README.md`、`docs/ARCHITECTURE.md`。
 
-Read NEWS_AI_PROJECT_SPEC.md and docs/ROADMAP.md before work. The user authorized implementation on 17 September 2026; the original spec's documentation-only status describes the preceding task.
+## 架构（2026-11-30 起）
 
-- TypeScript core; Node local development, Cloudflare Workers/Cron production, Neon PostgreSQL authority.
-- Generative model: OpenAI gpt-5.6-luna only. Never silently substitute another model. RSS first, Brave for fresh/broader retrieval; no OpenAI web search.
-- Implement by milestones. Report the actual tested state, not planned features as completed.
-- Permanent settings require explicit confirmation, an ownership check, expiry, and optimistic version validation. Memory and feedback cannot bypass this.
-- Keep private data user-scoped. Composite ownership keys and RLS are defense in depth; never run production requests as a table-owning/superuser database role.
-- Context must be bounded and relevant. Archive old chats; do not delete them during consolidation.
-- Record every billable attempt, distinguish unknown usage from zero, and use integer money units. No real provider calls in default tests.
-- Keep channel adapters, business services, retrieval, AI, database access, and accounting separate. Prefer simple typed functions over frameworks or autonomous agents.
-- Validate configuration and external inputs. Do not log keys, connection strings, raw private messages, or provider response bodies on errors.
-- Run npm run check, npm test, and npm run demo for foundation changes. Add focused tests for real invariants and failure paths.
-- Use versioned SQL migrations; do not edit an already deployed migration. Keep docs current and record significant decisions.
-- Do not edit synced references or the parent project's AGENTS.md. Never commit .env, .dev.vars, credentials, local databases, or generated output.
+- 前端：`web/` 静态网页，部署到 **Vercel**；`/api/*` 经 `web/vercel.json` 转发到后端。
+- 后端：仓库根目录的 Node + TypeScript，入口 `src/server.ts`，部署到 **Railway**。
+- 数据库与登录：**Neon** Postgres + Neon Auth。
+- Telegram、Cloudflare Workers、ChatGPT Sites、每日定时简报已移除；旧文档在 `docs/archive/`，只作历史参考。
 
-- Milestone 3 is deterministic article quality/clustering, superseding the original milestone label. Keep quality independent of LLM calls and private queries. Run npm run demo:quality when changing this pipeline; see docs/QUALITY_PIPELINE.md.
+## 规则
+
+- 生成模型只用 OpenAI `gpt-5.6-luna`，不得悄悄换模型。新闻检索用 RSS 优先、Brave 补充；不用 OpenAI 网页搜索。
+- 私人数据按用户隔离：所有用户数据查询都通过 `asUser()`；线上请求只能用受限角色（`news_runtime` 等），不能用表拥有者或超级用户。
+- 每次付费调用都要记账；「用量未知」与「0」要区分；金额用整数（nanodollar）。默认测试不得调用真实付费接口。
+- 永久性设置修改必须先预览、再确认，并校验归属、过期和版本。
+- 校验所有配置和外部输入；日志里不得出现密钥、连接串、私人消息或第三方接口的响应正文。
+- 数据库结构只能新增编号迁移（`migrations/`），不得修改已执行过的迁移。
+- 新环境变量要同时更新 `.env.example`（写清楚放在哪个平台、去哪里拿）和 `src/config/server-env.ts` 的启动检查。
+- 改完运行 `npm run check` 和 `npm test`；改前端时用 `npm run dev` 实际打开页面检查。
+- 报告实际测试过的状态，不要把计划中的功能说成已完成。
+- 不得提交 `.env`、凭据、本地数据库（`.local/`）或构建产物（`dist/`）。

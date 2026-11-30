@@ -1,32 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readConfig } from '../src/config/index.js';
+import { LUNA_MODEL } from '../src/config/index.js';
 import { initialPreferences, preferencesSchema } from '../src/domain/preferences.js';
-import { authorizeTelegramUser } from '../src/services/identity.js';
 import { estimateLunaCost, formatUsd, hasAllowance } from '../src/usage/pricing.js';
-import worker from '../src/entrypoints/worker.js';
+import { checkServerEnv } from '../src/config/server-env.js';
 
-test('offline defaults do not enable delivery or live providers', () => {
-  const config = readConfig({});
-  assert.equal(config.mode, 'offline');
-  assert.equal(config.model, 'gpt-5.6-luna');
-  assert.equal(config.limits.monthlyBudgetNanodollars, 10_000_000_000n);
-  assert.deepEqual(config.telegramAllowedUserIds, []);
+test('only Luna is allowed and new profiles do not enable delivery', () => {
+  assert.equal(LUNA_MODEL, 'gpt-5.6-luna');
   assert.equal(initialPreferences().deliveryEnabled, false);
   assert.deepEqual(initialPreferences().topics, {});
-});
-
-test('config rejects model substitution, bad limits and incomplete live settings without leaking secrets', () => {
-  assert.throws(() => readConfig({ OPENAI_MODEL: 'another-model' }), /OPENAI_MODEL/);
-  assert.throws(() => readConfig({ MAX_INPUT_TOKENS: '-1' }), /MAX_INPUT_TOKENS/);
-  assert.throws(() => readConfig({ MONTHLY_BUDGET_USD: '0.001' }), /MONTHLY_BUDGET_USD/);
-  assert.throws(() => readConfig({ TELEGRAM_ALLOWED_USER_IDS: 'abc' }), /TELEGRAM_ALLOWED_USER_IDS/);
-  assert.throws(() => readConfig({ APP_MODE: 'live', DATABASE_URL: 'sensitive-invalid-url' }), (error: Error) => {
-    assert.match(error.message, /DATABASE_URL/);
-    assert.doesNotMatch(error.message, /sensitive-invalid-url/);
-    return true;
-  });
-  assert.equal(readConfig({ MONTHLY_BUDGET_USD: '0.05' }).limits.monthlyBudgetNanodollars, 50_000_000n);
 });
 
 test('preferences reject unknown keys, invalid times, timezones and priority overflow', () => {
@@ -34,13 +16,6 @@ test('preferences reject unknown keys, invalid times, timezones and priority ove
   assert.throws(() => preferencesSchema.parse({ ...initialPreferences(), deliveryTime: '25:00' }));
   assert.throws(() => preferencesSchema.parse({ ...initialPreferences(), topics: { AI: 6 } }));
   assert.throws(() => preferencesSchema.parse({ ...initialPreferences(), admin: true }));
-});
-
-test('Telegram allowlist denies missing, numeric and foreign identities', () => {
-  assert.equal(authorizeTelegramUser('12345', ['12345']), '12345');
-  for (const value of [undefined, 12345, '12346', '']) {
-    assert.throws(() => authorizeTelegramUser(value, ['12345']), /FORBIDDEN/);
-  }
 });
 
 test('Luna pricing uses cached input as a subset and preserves unknown usage', () => {
@@ -61,9 +36,23 @@ test('allowance accounts for reservations and fails closed on unknown costs', ()
   assert.throws(() => hasAllowance({ ...base, spent: -1n }));
 });
 
-test('Worker exposes health only and does not claim integrations are live', async () => {
-  const response = await worker.fetch(new Request('https://example.test/health'));
-  assert.equal(response.status, 200);
-  assert.equal((await response.json()).liveIntegrations, false);
-  assert.equal((await worker.fetch(new Request('https://example.test/telegram', { method: 'POST' }))).status, 404);
+const authEnv = {
+  NEON_AUTH_BASE_URL:'https://ep-fixture.neonauth.ap-southeast-1.aws.neon.tech/neondb/auth',
+  NEON_AUTH_COOKIE_SECRET:'a'.repeat(32),
+  NEON_AUTH_ORIGIN:'https://news.example.com',
+  DATABASE_URL:'postgresql://news_runtime:secret-value@ep-x.ap-southeast-1.aws.neon.tech/neondb?sslmode=require',
+};
+test('server start-up check names missing variables without printing values', () => {
+  const empty = checkServerEnv({}, false);
+  assert.deepEqual(empty.problems, ['NEON_AUTH_BASE_URL','NEON_AUTH_COOKIE_SECRET','NEON_AUTH_ORIGIN','DATABASE_URL']);
+  assert.deepEqual(checkServerEnv(authEnv, false).problems, []);
+  const insecure = checkServerEnv({...authEnv, NEON_AUTH_ORIGIN:'http://news.example.com'}, false);
+  assert.equal(insecure.problems.length, 1);
+  assert.doesNotMatch(insecure.problems.join(), /secret-value/);
+  const live = checkServerEnv({...authEnv, WEB_LIVE_NEWS_ENABLED:'YES', WEB_AI_ENABLED:'YES'}, false).problems;
+  for (const name of ['COLLECTOR_DATABASE_URL','QUALITY_DATABASE_URL','OPENAI_API_KEY','BRAVE_API_KEY','WEB_AI_MONTHLY_BUDGET_NANODOLLARS']) {
+    assert.ok(live.includes(name), name);
+  }
+  assert.deepEqual(checkServerEnv({...authEnv, DATABASE_URL:undefined, NEON_AUTH_ORIGIN:'http://localhost:3001'}, true).problems, []);
+  assert.match(checkServerEnv({...authEnv, FIREBASE_PROJECT_ID:'news-agent'}, false).warnings.join(), /FIREBASE_PRIVATE_KEY/);
 });

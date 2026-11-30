@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { before, after, test } from 'node:test';
-import { localDatabase } from '../scripts/local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { asUser, type Database } from '../src/db/database.js';
 import { createUser } from '../src/services/identity.js';
 import { readPreferences, proposePreferences, decideProposal } from '../src/services/preferences.js';
@@ -12,7 +12,8 @@ import { generateDigest, readDigest, type DigestRequest } from '../src/digest/se
 import { loadRankedStories } from '../src/digest/ranked-stories.js';
 import { selectDigestStories } from '../src/digest/selection.js';
 import { digestConfigSchema } from '../src/digest/config.js';
-import { digestResponseSchema } from '../src/digest/schema.js';
+import { digestResponseSchema, parseDigestOutput } from '../src/digest/schema.js';
+import { hasSupportedNumbers } from '../src/digest/grounding.js';
 import { digestLiveConfig } from '../src/digest/live-config.js';
 import { renderDigest } from '../src/digest/render.js';
 import type { RankedStory } from '../src/digest/types.js';
@@ -23,20 +24,53 @@ import { DIGEST_NOW as now, DIGEST_START as periodStart, DIGEST_END as periodEnd
   digestTestLimits as limits, digestFixtureModel as model, seedDigestRankings } from './fixtures/digest.js';
 
 let db: Awaited<ReturnType<typeof localDatabase>>;
-let identity = 71000;
 before(async () => { db = await localDatabase(); });
 after(async () => { await db?.close(); });
 async function setup(): Promise<DigestRequest> {
-  const userId = await createUser(db.owner,String(++identity));
+  const userId = await createUser(db.owner);
   const rankingId = await seedDigestRankings(db,userId);
   return {userId,operationId:crypto.randomUUID(),rankingOperationIds:[rankingId],periodStart,periodEnd};
 }
 const run = (request: DigestRequest, provider = model, database = db.runtime) => generateDigest(database,provider,request,limits,{},now);
 const fake = (generate: LanguageModel['generate']): LanguageModel => ({model:LUNA_MODEL,generate});
 
+test('reader details require quotes from their cited source and feedback changes recommendation order', async () => {
+  assert.equal(hasSupportedNumbers('The team scored 27 points.',['They won after scoring 27 points.']),true);
+  assert.equal(hasSupportedNumbers('They won 27–0.',['They won after scoring 27 points.']),false);
+  assert.equal(hasSupportedNumbers('They won 27–0.',['They won after scoring 27 points.','A player wears number 0.']),false);
+  const request = await setup();
+  const ranked = await loadRankedStories(db.runtime,request.userId,request.rankingOperationIds,now,periodStart,periodEnd);
+  const first = ranked[0]!, second = ranked[1]!;
+  const feedback = [
+    {cluster_id:first.classification.clusterId,topics:[],entities:[],direction:'less' as const},
+    {cluster_id:second.classification.clusterId,topics:[],entities:[],direction:'more' as const},
+  ];
+  const selected = selectDigestStories([first,second],initialPreferences(),'normal',{},feedback);
+  assert.equal(selected[0]?.classification.clusterId,second.classification.clusterId);
+  const current = selected[0]!;
+  const lead = current.sources[0]!;
+  const evidence = {articleId:lead.articleId,quote:lead.snippet};
+  const story = {clusterId:current.classification.clusterId,summary:current.headline,whyItMatters:'An example.',
+    evidence:[evidence],keyPoints:[{...evidence,text:lead.snippet}]};
+  const config = digestConfigSchema.parse({});
+  const parse = (value:unknown) => parseDigestOutput(value,[current],config,'normal',true);
+  assert.deepEqual(parse({items:[story]}).items[0]?.keyPoints,[{...evidence,text:lead.snippet}]);
+  const provider = fake(async request=>{
+    const response = await model.generate(request);
+    const output = JSON.parse(response.text);
+    output.items[0].keyPoints = [{...output.items[0].evidence[0],text:'An unsupported point',quote:'An invented source quotation'}];
+    output.items[0].evidence[0].quote = 'An invented source quotation';
+    return {...response,text:JSON.stringify(output)};
+  });
+  const {digest} = await run({...request,reader:true},provider);
+  const items = digest!.sections.flatMap(section=>section.items);
+  assert.ok(items.some(item=>item.summaryFromSource && !item.keyPoints?.length));
+  assert.ok(items.some(item=>!item.summaryFromSource));
+});
+
 test('a newer quality refresh cannot change evidence or links used by an owned saved ranking',async()=>{
   const f=await localDatabase();try {
-    const userId=await createUser(f.owner,'880004'),rankingId=await seedDigestRankings(f,userId);
+    const userId=await createUser(f.owner),rankingId=await seedDigestRankings(f,userId);
     const request={userId,operationId:crypto.randomUUID(),rankingOperationIds:[rankingId],periodStart,periodEnd};
     const before=await loadRankedStories(f.runtime,userId,[rankingId],now,periodStart,periodEnd);
     await f.owner.query("UPDATE articles SET description='New text must not replace old ranking evidence'");
@@ -294,7 +328,7 @@ test('digest budget includes existing ranking charges and failed unknown digest 
 });
 
 test('clustered stories preserve multiple stored source names and links', async () => {
-  const userId = await createUser(db.owner,String(++identity));
+  const userId = await createUser(db.owner);
   await db.collector.transaction(async tx => persistArticle(tx,await normalizeArticle({
     url:'https://second.example.com/telescope',title:'Orbital lab publishes open telescope software',source:'Second Fictional News',
     excerpt:'The fictional Orbital lab released telescope software for researchers.',publishedAt:'2026-09-23T08:00:00Z',

@@ -2,7 +2,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import type { Clock, NewsCandidate, NewsRetriever, RetrievalBatch, RetrievalRequest } from '../domain/ports.js';
 import { systemClock } from '../domain/ports.js';
 import { fetchText, RetrievalError, type Fetcher } from './http.js';
-import { parseDate } from './normalize.js';
+import { parseDate, plainText } from './normalize.js';
 import { safeImageUrl } from './images.js';
 import { rssSourceSchema, type RssSource } from './sources.js';
 
@@ -59,8 +59,10 @@ export class RssRetriever implements NewsRetriever {
       // Media RSS thumbnails are explicitly images, including extensionless URLs.
       const imageUrl=[...declaredImages,...list(item.thumbnail).map(object),...list(object(item.group).thumbnail).map(object)]
         .map(m=>safeImageUrl(m['@_url']??m['@_href'])).find(Boolean)??null;
+      const preview = text(atom ? item.summary : item.description);
+      const extended = atom ? text(item.content) : text(item.encoded);
       items.push({ url, title, source: this.source.name, publishedAt, fetchedAt,imageUrl,
-        excerpt: text(atom ? item.summary ?? item.content : item.description ?? item.encoded),
+        excerpt: plainText(extended).length > plainText(preview).length ? extended : preview,
         contentKind: 'feed_excerpt', dateKind: publishedAt ? 'published' : 'unknown',
         rawMetadata: { guid: text(item.guid ?? item.id), published: text(rawDate), updated: text(item.updated), category: item.category ?? null },
       });

@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { access } from 'node:fs/promises';
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { OpenAIResponses, ModelError } from '../src/ai/openai.js';
 import { openaiLiveConfig, OpenAILiveConfigError } from '../src/ai/live-config.js';
 import { refreshQuality } from '../src/quality/service.js';
@@ -28,7 +28,7 @@ async function main() {
     const usage=await asUser(db.runtime,config.userId,tx=>tx.query(`SELECT model,input_tokens,output_tokens,cached_input_tokens,
       estimated_cost_nanodollars::text,execution_time_ms,job_type,user_id,status FROM ai_usage WHERE operation_id=$1 AND user_id=$2`,[id,config.userId]));
     console.log(JSON.stringify({operationId:id,ranked:result.stories.length,usage:usage.rows[0]}));
-    console.log('Ranking saved locally. No digest, search, Telegram, or scheduled work.');
+    console.log('Ranking saved locally. No digest or search work.');
   } finally {await db.close();}
 }
 main().catch(error=>{

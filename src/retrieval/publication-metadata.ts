@@ -4,13 +4,13 @@ import { RetrievalError,publicHttpsUrl } from './http.js';
 
 export const MAX_HEAD_BYTES=65536;
 
-export function publicationTime(value:unknown,now:Date):string|null {
+export function publicationTime(value:unknown,now:Date,earliest=+now-86400000):string|null {
   if(typeof value!=='string'||value.length>100)return null;
   const raw=value.trim();
   // Date-only and timezone-free values cannot establish a publication instant.
   if(!/(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})|\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC|[+-]\d{4}))$/i.test(raw))return null;
   const parsed=parseDate(raw);
-  if(!parsed||Date.parse(parsed)>+now||Date.parse(parsed)<+now-86400000)return null;
+  if(!parsed||Date.parse(parsed)>+now||Date.parse(parsed)<earliest)return null;
   return parsed;
 }
 

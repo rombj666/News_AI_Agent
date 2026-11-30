@@ -21,6 +21,7 @@ export interface RetrievalRequest {
   since: Date;
   limit: number;
   signal: AbortSignal;
+  searchIndex?: 'headline' | 'archive-news';
   etag?: string;
   lastModified?: string;
 }
@@ -47,11 +48,5 @@ export interface LanguageModel {
     text: string;
     usage: { inputTokens: number; cachedInputTokens: number | null; outputTokens: number } | null;
     requestId: string | null;
-  }>;
-}
-
-export interface DigestDelivery {
-  send(request: { userId: string; digestId: string; text: string; idempotencyKey: string }): Promise<{
-    status: 'sent' | 'uncertain'; messageIds: string[];
   }>;
 }

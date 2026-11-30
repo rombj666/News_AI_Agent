@@ -3,7 +3,7 @@ import { asUser } from '../db/database.js';
 
 // Terminalize abandoned generation, never repeat it. Unknown ledger entries and
 // reservations remain intact; only an explicit reconciled/operator action can
-// release uncertain spend. Delivery and Telegram jobs are deliberately excluded.
+// release uncertain spend.
 export async function recoverGenerationInTransaction(tx:Queryable,userId:string,now:Date) {
   const expired=await tx.query<{id:string}>(`UPDATE job_runs SET status='uncertain',error_code='JOB_LEASE_EXPIRED',updated_at=$2
     WHERE user_id=$1 AND job_type IN ('news_ranking','news_digest') AND status IN ('running','pending')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
-import { localDatabase } from '../scripts/local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { canonicalUrl, normalizeArticle, parseDate } from '../src/retrieval/normalize.js';
 import { persistArticle } from '../src/retrieval/repository.js';
 import { prepareStories } from '../src/quality/pipeline.js';

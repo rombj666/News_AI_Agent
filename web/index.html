@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#2244d9">
+  <meta name="description" content="你的个人新闻简报、新闻收藏和 AI 解读。">
+  <title>AI News Agent</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./app.css">
+  <script src="./app.js" type="module"></script>
+</head>
+<body>
+<div id="news-daybreak">
+  <div class="frame">
+    <header class="header">
+      <button class="brand" type="button" data-route="home"><span class="brand-mark" aria-hidden="true"></span>AI News Agent</button>
+      <nav class="navigation" aria-label="主导航" data-session hidden>
+        <button data-route="home">今日简报</button><button data-route="discover">发现</button>
+        <button data-route="saved">收藏</button><button data-route="history">历史</button>
+      </nav>
+      <button class="profile" type="button" data-route="profile" data-session hidden>我的设置</button>
+      <button class="outline-button" type="button" data-route="signin" data-guest>登录</button>
+    </header>
+    <main id="screen" class="main" tabindex="-1">
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="kicker">个人新闻简报</div><h1>读懂今天。</h1><p>浏览精选、收藏新闻，读一读背后的原因。</p>
+          <button type="button" class="pill-button" data-route="signin">登录</button>
+          <button type="button" class="outline-button" data-route="signup">创建账号</button>
+        </div>
+        <div class="graphic" aria-hidden="true"><span class="lines"></span><span class="tile"></span><span class="spark"></span><span class="dot"></span></div>
+      </section>
+    </main>
+    <nav class="dock" aria-label="移动端主导航" data-session hidden>
+      <button data-route="home">简报</button><button data-route="discover">发现</button>
+      <button data-route="saved">收藏</button><button data-route="history">历史</button><button data-route="profile">我的</button>
+    </nav>
+    <div id="status" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+  </div>
+</div>
+</body>
+</html>

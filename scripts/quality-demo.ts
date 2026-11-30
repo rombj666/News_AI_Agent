@@ -1,4 +1,4 @@
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { normalizeArticle } from '../src/retrieval/normalize.js';
 import { persistArticle } from '../src/retrieval/repository.js';
 import { prepareStories } from '../src/quality/pipeline.js';

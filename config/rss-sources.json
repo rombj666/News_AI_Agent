@@ -11,6 +11,41 @@
     "name": "BBC World",
     "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
     "category": "world",
-    "enabled": false
+    "enabled": true
+  },
+  {
+    "id": "bbc-business",
+    "name": "BBC Business",
+    "url": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "category": "business",
+    "enabled": true
+  },
+  {
+    "id": "bbc-science",
+    "name": "BBC Science & Environment",
+    "url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+    "category": "science",
+    "enabled": true
+  },
+  {
+    "id": "bbc-sport",
+    "name": "BBC Sport",
+    "url": "https://feeds.bbci.co.uk/sport/rss.xml",
+    "category": "sport",
+    "enabled": true
+  },
+  {
+    "id": "democracy-now",
+    "name": "Democracy Now!",
+    "url": "https://www.democracynow.org/democracynow.rss",
+    "category": "world",
+    "enabled": true
+  },
+  {
+    "id": "malay-mail-malaysia",
+    "name": "Malay Mail",
+    "url": "https://www.malaymail.com/feed/rss/malaysia",
+    "category": "malaysia",
+    "enabled": true
   }
 ]

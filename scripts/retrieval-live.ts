@@ -1,6 +1,6 @@
 import { readFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { liveRetrievalConfig } from '../src/retrieval/live-config.js';
 import { safeLiveError } from '../src/retrieval/live-errors.js';
 import { parseRssSources } from '../src/retrieval/sources.js';

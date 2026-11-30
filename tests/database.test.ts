@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { localDatabase } from '../scripts/local-db.js';
-import { loadMigrations, migrate } from '../scripts/migrations.js';
+import { localDatabase } from '../src/db/local.js';
+import { loadMigrations, migrate } from '../src/db/file-migrations.js';
 import { asUser,type Database } from '../src/db/database.js';
 import { PGlite } from '@electric-sql/pglite';
-import { databaseReadiness } from '../src/production/readiness.js';
+import { databaseReadiness } from '../src/db/readiness.js';
 import { createUser } from '../src/services/identity.js';
 import { decideProposal, proposePreferences, readPreferences } from '../src/services/preferences.js';
 import { createConversation, saveMessage, searchHistory } from '../src/services/history.js';
@@ -19,8 +19,8 @@ const clock = { now: () => now };
 
 before(async () => {
   db = await localDatabase();
-  alice = await createUser(db.owner, '12345');
-  bob = await createUser(db.owner, '67890');
+  alice = await createUser(db.owner);
+  bob = await createUser(db.owner);
 });
 after(async () => { await db?.close(); });
 
@@ -33,8 +33,7 @@ test('migrations are repeatable, checksum protected and atomic on failure', asyn
   assert.equal(result.rows[0]!.relation, null);
 });
 
-test('onboarding is repeatable and does not reset an existing profile', async () => {
-  assert.equal(await createUser(db.owner, '12345'), alice);
+test('each onboarding creates a separate user with default preferences', async () => {
   assert.notEqual(alice, bob);
   assert.equal((await readPreferences(db.runtime, bob)).document.deliveryEnabled, false);
 });
@@ -160,6 +159,7 @@ test('0012/0013 upgrade populated legacy data without losing holds, rewriting pu
     await migrate(owner,migrations.filter(m=>m.name.startsWith('0013_')));
     const article=(await owner.query<{published_at:Date;publication_provenance:unknown}>('SELECT published_at,publication_provenance FROM articles')).rows[0]!;
     assert.equal(article.published_at.toISOString(),now.toISOString());assert.equal(article.publication_provenance,null);
+    assert.deepEqual(await migrate(owner,migrations),['0014_web_app.sql','0015_web_search_briefings.sql']);
     assert.deepEqual(await migrate(owner,migrations),[]);
   }finally{await engine.close();}
 });

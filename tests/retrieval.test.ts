@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { before, after, test } from 'node:test';
-import { localDatabase } from '../scripts/local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { asUser,type Database } from '../src/db/database.js';
 import { createUser } from '../src/services/identity.js';
 import { RssRetriever } from '../src/retrieval/rss.js';
@@ -160,7 +160,7 @@ test('bad Brave responses, rate limits, timeouts and oversize bodies fail withou
   const aborted = new AbortController(); aborted.abort();
   await assert.rejects(() => fetchText(response(''), 'https://example.com', {}, aborted.signal), /ABORTED_OR_TIMEOUT/);
   await assert.rejects(() => fetchText(response('too large'), 'https://example.com', {}, request().signal, 3), /RESPONSE_TOO_LARGE/);
-  await assert.rejects(() => new BraveRetriever('key', async () => { throw new Error('secret-key and private-query'); }, clock).collect(request()), /^RetrievalError: NETWORK_OR_ENCODING_ERROR$/);
+  await assert.rejects(() => new BraveRetriever('key', async () => { throw new Error('secret-key and private-query'); }, clock).collect(request()), /^RetrievalError: FETCH_FAILED$/);
 });
 
 test('canonical URLs strip tracking/fragments while preserving content queries and path semantics', () => {
@@ -299,8 +299,8 @@ test('account budget and daily request limits block fetching before spending', a
 });
 
 test('private query/provenance is isolated while public articles are shared read-only', async () => {
-  const alice = await createUser(db.owner, '80001');
-  const bob = await createUser(db.owner, '80002');
+  const alice = await createUser(db.owner);
+  const bob = await createUser(db.owner);
   const run = await collectNews(db.collector, new BraveRetriever('key', response(brave), clock), braveRun({ userId: alice, query: 'private research topic' }), { limits, clock });
   const aliceRows = await asUser(db.runtime, alice, (tx) => tx.query('SELECT * FROM retrieval_runs WHERE id=$1', [run.id]));
   const bobRows = await asUser(db.runtime, bob, (tx) => tx.query('SELECT * FROM retrieval_runs WHERE id=$1', [run.id]));
@@ -446,7 +446,7 @@ test('three weak Brave inputs recover two eligible stories, cache proofs and pre
     await collectNews(f.collector,provider,braveRun(),{limits,clock,publicationVerification:publisherOptions(transport)});
     assert.equal(reads,6,'verified and definitive-negative caches prevent redundant publisher requests');
     assert.equal((await f.owner.query('SELECT count(*)::integer AS n FROM articles')).rows[0]!.n,3);
-    const uid=await createFixtureUser(f.owner,'991001'),rankingId=crypto.randomUUID();
+    const uid=await createFixtureUser(f.owner),rankingId=crypto.randomUUID();
     await rankStories(f.runtime,{model:'gpt-5.6-luna',generate:async req=>({text:JSON.stringify({stories:JSON.parse(req.context).stories.map((s:{clusterId:string})=>({clusterId:s.clusterId,
       primaryCategory:'technology',secondaryCategories:[],region:null,countries:[],importanceScore:50,userRelevanceScore:50,confidence:0.8,importanceReason:'Fictional fixture.',entities:[],topics:[]}))}),
       usage:{inputTokens:100,cachedInputTokens:0,outputTokens:100},requestId:null})},uid,rankingId,quality,digestTestLimits,clock.now());

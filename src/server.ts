@@ -1,0 +1,164 @@
+// 后端启动入口。
+//   npm start    → 正式环境（Railway）：只提供 API，监听 0.0.0.0:$PORT。
+//   npm run dev  → 本地开发：同时托管 web/ 前端，打开 http://localhost:3001 即可使用。
+//
+// 提供的路径：
+//   GET  /health         健康检查（Railway 用）
+//   /api/auth/*          注册、登录、退出（Neon Auth）
+//   /api/web/*           网页功能：首页简报、搜索、详情、收藏、偏好、问答、推送
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { mkdir, readFile } from 'node:fs/promises';
+import { authSettings, handleApi } from './http/auth.js';
+import { configuredNewsNow } from './http/news-setup.js';
+import { checkServerEnv } from './config/server-env.js';
+import { OpenAIResponses } from './ai/openai.js';
+import { neonDatabase } from './db/neon.js';
+import { parseRssSources } from './retrieval/sources.js';
+
+const local = process.argv.includes('--local');
+// 留空的变量（例如照抄 .env.example 的 `MAX_INPUT_TOKENS=`）一律视为「未填写」。
+const filled = Object.fromEntries(Object.entries(process.env).filter(([,value]) => value !== undefined && value.trim() !== ''));
+const rawPort = filled.PORT ?? (local ? '3001' : '3000');
+if (!/^\d{1,5}$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) throw Error('INVALID_PORT');
+const port = Number(rawPort);
+const env: NodeJS.ProcessEnv = {
+  ...filled, PORT:String(port),
+  // 本地开发时浏览器访问的就是 localhost，登录网址跟随端口。
+  ...(local ? {NEON_AUTH_ORIGIN:`http://localhost:${port}`} : {}),
+};
+
+// ---- 1. 检查环境变量 ----
+const {problems,warnings,features} = checkServerEnv(env,local);
+for (const warning of warnings) console.warn(warning);
+if (problems.length) {
+  console.error(`启动失败：以下环境变量缺少或无效 → ${problems.join(', ')}`);
+  console.error('请对照 .env.example 填写（Railway：服务 → Variables）。');
+  process.exit(1);
+}
+const auth = authSettings(env);
+
+// ---- 2. 数据库：本地用 PGlite，正式环境用 Neon ----
+const localStore = local && env.WEB_LOCAL_DATABASE !== 'NO' ? await (async () => {
+  await mkdir('.local',{recursive:true});
+  const {localDatabase} = await import('./db/local.js');
+  return localDatabase('.local/news-web');
+})() : undefined;
+
+// ---- 3. 即时新闻搜索（可选：WEB_LIVE_NEWS_ENABLED=YES）----
+const freshNews = features.liveNews ? await (async () => {
+  const sourceJson = env.RSS_SOURCES_JSON ?? await readFile(new URL('../config/rss-sources.json',import.meta.url),'utf8');
+  const sources = parseRssSources(JSON.parse(sourceJson)).filter(source=>source.enabled).slice(0,8);
+  if (!sources.length) {
+    console.error('启动失败：没有启用的 RSS 来源（config/rss-sources.json 或 RSS_SOURCES_JSON）。');
+    process.exit(1);
+  }
+  const model = new OpenAIResponses(env);
+  if (localStore) return configuredNewsNow(env,localStore,model,sources,undefined,env.WEB_BRAVE_UNLIMITED === 'YES');
+  const runtime = neonDatabase(env.DATABASE_URL!,'news_runtime');
+  const collector = neonDatabase(env.COLLECTOR_DATABASE_URL!,'news_collector');
+  const quality = neonDatabase(env.QUALITY_DATABASE_URL!,'news_quality');
+  const {rows} = await runtime.db.query<{allowed:boolean}>(`SELECT
+    provider_policy_enabled('openai') AND provider_policy_enabled('brave') AS allowed`);
+  if (!rows[0]?.allowed) {
+    console.error('启动失败：数据库里还没有 OpenAI/Brave 的用量上限。请先运行 npm run db:setup（见 docs/DEPLOYMENT.md）。');
+    process.exit(1);
+  }
+  return configuredNewsNow(env,{runtime:runtime.db,collector:collector.db,quality:quality.db},model,sources);
+})() : undefined;
+
+// ---- 4. 本地开发时顺便托管前端文件 ----
+const staticFiles = new Map([
+  ['/','index.html'], ['/index.html','index.html'], ['/app.js','app.js'], ['/app.css','app.css'],
+  ['/firebase-config.js','firebase-config.js'], ['/firebase-messaging-sw.js','firebase-messaging-sw.js'],
+  ['/manifest.webmanifest','manifest.webmanifest'], ['/icon.svg','icon.svg'],
+]);
+const fileTypes:Record<string,string> = {
+  html:'text/html; charset=utf-8', js:'text/javascript; charset=utf-8', css:'text/css; charset=utf-8',
+  webmanifest:'application/manifest+json', svg:'image/svg+xml',
+};
+async function serveLocalFrontend(request:Request):Promise<Response | null> {
+  if (!local || (request.method !== 'GET' && request.method !== 'HEAD')) return null;
+  const file = staticFiles.get(new URL(request.url).pathname);
+  if (!file) return null;
+  try {
+    const bytes = await readFile(new URL('../web/'+file,import.meta.url));
+    return new Response(bytes,{headers:{
+      'Content-Type':fileTypes[file.split('.').pop()!]!,
+      'Cache-Control':'no-cache', 'X-Content-Type-Options':'nosniff',
+    }});
+  } catch {return new Response(null,{status:404});}
+}
+
+function route(request:Request):Promise<Response | null> | Response {
+  const path = new URL(request.url).pathname;
+  if (request.method === 'GET' && path === '/health') return Response.json({status:'ok',service:'news-ai-agent'});
+  if (path.startsWith('/api/')) return handleApi(request,env,auth,localStore?.runtime,freshNews);
+  return serveLocalFrontend(request);
+}
+
+// ---- 5. HTTP 服务器（Node 请求 ⇄ Web 标准 Request/Response）----
+function toWebRequest(incoming:IncomingMessage):Request {
+  const path = incoming.url ?? '/';
+  if (!path.startsWith('/') || path.startsWith('//')) throw Error('INVALID_REQUEST_TARGET');
+  const headers = new Headers();
+  for (const [key,value] of Object.entries(incoming.headers)) {
+    if (Array.isArray(value)) value.forEach(item => headers.append(key,item));
+    else if (value !== undefined) headers.set(key,value);
+  }
+  const method = incoming.method ?? 'GET';
+  const init:RequestInit & {duplex?:'half'} = {method,headers};
+  if (method !== 'GET' && method !== 'HEAD') {
+    init.body = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+    init.duplex = 'half';
+  }
+  return new Request(new URL(path,'http://localhost'),init);
+}
+
+async function serve(incoming:IncomingMessage,outgoing:ServerResponse) {
+  let request:Request;
+  try { request = toWebRequest(incoming); }
+  catch { outgoing.writeHead(400).end(); return; }
+  try {
+    const response = await route(request) ?? new Response(null,{status:404});
+    response.headers.forEach((value,key) => {
+      if (key !== 'set-cookie') outgoing.setHeader(key,value);
+    });
+    const cookies = response.headers.getSetCookie();
+    if (cookies.length) outgoing.setHeader('Set-Cookie',cookies);
+    outgoing.writeHead(response.status);
+    if (response.body && request.method !== 'HEAD') {
+      await pipeline(Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>),outgoing);
+    } else outgoing.end();
+  } catch {
+    if (outgoing.destroyed) return;
+    console.error('NODE_HTTP_REQUEST_FAILED');
+    if (!outgoing.headersSent) outgoing.writeHead(500).end();
+    else outgoing.destroy();
+  } finally {
+    // Discard an unused body on responses that return before parsing the input.
+    if (!incoming.readableEnded && !incoming.destroyed) incoming.resume();
+  }
+}
+
+const server = createServer((incoming,outgoing) => { void serve(incoming,outgoing); });
+server.on('error',() => { console.error('NODE_HTTP_LISTEN_FAILED'); process.exitCode = 1; });
+server.listen(port,local ? 'localhost' : '0.0.0.0',() => {
+  console.log(`News AI Agent ${local ? `本地开发：http://localhost:${port}` : `API 已启动，端口 ${port}`}`);
+  console.log(`功能：即时搜索=${features.liveNews ? '开' : '关'}，AI 问答=${features.ai ? '开' : '关'}，手机推送=${features.push ? '开' : '关'}`);
+});
+
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  const deadline = setTimeout(() => process.exit(0),9_000);
+  deadline.unref();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await localStore?.close();
+  clearTimeout(deadline);
+}
+process.on('SIGTERM',() => { void shutdown(); });
+process.on('SIGINT',() => { void shutdown(); });

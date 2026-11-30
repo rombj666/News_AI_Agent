@@ -1,44 +1,61 @@
-# Architecture
+# 架构说明
 
-M1.2 adds [channel-neutral background processing](M1_2_BACKEND_RELIABILITY.md)
-through `runBackendNews` and a bounded `runBackendBatch`. These internal services
-take user UUIDs and do retrieval, immutable quality, metered ranking and persisted
-digest generation without delivery. They introduce no public endpoint or auth
-system. A nullable Telegram identity permits future unlinked users while UUID
-ownership and existing Telegram checks remain intact. Existing production
-Telegram mappings and feed limits are unchanged.
+## 三个平台各自负责什么
 
-Run long news operations in a Cron/long-lived background context, not a short HTTP
-`waitUntil` window. The channel-neutral service enforces an eight-minute maximum
-deadline, stable child operation IDs, expiring orchestration leases and safe
-replay. It requires explicit operator provider-resource policies before network
-work; no new allowance is seeded. See the report for rollout and compatibility
-limits. The historical milestone notes below describe the original architecture.
+| 平台 | 放什么 | 说明 |
+| --- | --- | --- |
+| **Vercel** | `web/` 静态网页 | 没有服务器代码。`web/vercel.json` 把所有 `/api/*` 请求转发到 Railway，浏览器始终只看到 Vercel 的网址 |
+| **Railway** | Node 后端（仓库根目录） | 一个常驻进程，`npm start` 启动 `dist/server.js`，监听 Railway 提供的 `PORT` |
+| **Neon** | Postgres 数据库 + Neon Auth | 数据库存业务数据；Neon Auth 存账号和密码，后端通过 `@neon/auth` 调用 |
 
-Milestone 7 adds one local [scheduled pipeline](SCHEDULING.md): shared collection
-batch -> existing quality -> existing metered ranking -> saved digest -> existing
-Telegram renderer/adapter. A persisted user/date/type claim precedes external
-work. Confirmed preferences remain the delivery-settings authority. Production
-scheduling/deployment is deferred.
+### 为什么前端要经过 Vercel 转发，而不是直接请求 Railway？
 
-Specification sections 1–3 and 9 are authoritative. Local code uses TypeScript with dependency injection; runtime-neutral services depend on typed ports. Node is the development runtime, Workers/Cron the later production runtime, and Neon PostgreSQL the persistent state authority.
+登录状态保存在 HTTP-only Cookie 里。如果网页在 `xxx.vercel.app`、接口在 `xxx.up.railway.app`，这个 Cookie 对浏览器来说是「第三方 Cookie」，Safari 和新版 Chrome 会拦截，用户会一直登不进去。经过 Vercel 转发后，网页和接口在同一个网址，Cookie 就是第一方的，也不需要处理跨域（CORS）。
 
-```text
-RSS + Brave -> normalize/filter/deduplicate -> shared public articles
-  -> deterministic freshness/quality -> story clusters + candidate representatives
-  -> future Luna classify/rank -> Luna digest -> saved digest
-  -> DeliveryEngine -> Telegram
+Vercel 等待后端开始回应的上限是 120 秒。搜索接口一开始就会先送出「已收录的相关报道」，再逐步送出进度和最终简报，所以不会碰到这个上限。
 
-Telegram -> authenticate/deduplicate -> commands or intent classification
-  -> preference proposal | existing article Q&A | cache/fresh search
-  -> bounded Context Builder -> Luna when necessary
+## 一次请求的流程
+
+```
+浏览器 POST /api/auth/signin
+  → Vercel 转发 → Railway src/server.ts
+  → src/http/auth.ts：检查 Origin = NEON_AUTH_ORIGIN（防跨站）→ 调用 Neon Auth → 写入登录 Cookie
+
+浏览器 GET /api/web/latest
+  → src/http/auth.ts：用 Cookie 向 Neon Auth 取当前用户
+  → src/http/web-api.ts：
+      provisionWebUser()  Neon 用户 → 本应用的用户 UUID（首次登录自动建档）
+      以 news_runtime 角色连接 Neon，并在事务里设定 app.user_id
+      → 数据库的行级安全（RLS）保证只能读写自己的数据
+
+浏览器 POST /api/web/news/search（流式返回）
+  → src/services/news-now.ts
+      1. 先返回站内已收录的相关报道
+      2. RSS + Brave 抓新报道（news_collector 角色）
+      3. 去重、判断新鲜度、归成新闻组（news_quality 角色）
+      4. OpenAI 排序 + 写简报，每次调用前先预留预算、结束后记账
+      5. 返回简报
 ```
 
-No model tools search or mutate permanent settings. Existing-news Q&A must not automatically search. Shared collection is separate from private queries, preferences, conversations, and usage. Confirmation is a backend transaction, not an LLM instruction.
+## 数据库角色
 
-PostgreSQL access uses the existing query/transaction interface, implemented locally by PGlite. A later Neon adapter must maintain single-transaction connection and local user context. Milestone 2 extends NewsRetriever and ai_usage, without creating another database/accounting system. Worker still exposes only GET /health with no schedule or webhook.
+| 角色 | 谁用 | 能做什么 |
+| --- | --- | --- |
+| `neondb_owner` | 只在你电脑上跑 `npm run db:setup` 时用 | 建表、授权、设置用量上限。**不要放到 Railway** |
+| `news_runtime` | Railway：`DATABASE_URL` | 读写用户自己的数据（受 RLS 限制） |
+| `news_collector` | Railway：`COLLECTOR_DATABASE_URL` | 写入公共新闻与检索记录 |
+| `news_quality` | Railway：`QUALITY_DATABASE_URL` | 去重与归类 |
 
-Use a least-privilege runtime role and transaction-local app.user_id for private RLS policies. Migration owner is never the request role. Collection uses a restricted news_collector service role. Public articles are shared; private query/provenance are scoped through runs. Only trusted internal code can supply a private run's user identity.
+后端每次连接都会检查自己不是超级用户、不拥有任何表，否则拒绝工作。
 
-External actions require persistent run state, bounded attempts, and idempotency keys before live adapters are enabled. Model output is validated as data. Provider calls must pass through metering and allowances; failures with unknown usage remain visible.
+## 费用控制
 
+- **每个用户的月预算**：`OPENAI_RANKING_…`、`OPENAI_DIGEST_…`、`RETRIEVAL_…`、`WEB_AI_…`（Railway 变量）。
+- **全站月度上限**：存在数据库 `provider_resource_policies` 表，由 `npm run db:setup` 写入。没有这一项，即时搜索不会启动。
+- 每次付费调用都会先写一条「预留」记录；结果不确定的调用会保留预留，不会被当成 0 元。
+
+## 目前没有的功能
+
+- 每日定时简报（原来依赖 Telegram，已移除；以后可改成给网页用户生成并推送）
+- 找回密码、邮箱验证
+- Flutter 原生应用、付费订阅

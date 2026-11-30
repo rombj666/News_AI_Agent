@@ -52,7 +52,7 @@ export function neonDatabase(url:string,role?:DatabaseRole) {
   const pool=new Pool({connectionString:validateNeonUrl(url),max:3,connectionTimeoutMillis:15000,idleTimeoutMillis:1000});
   // Never print driver errors: they can contain SQL, private data or credentials.
   pool.on('error',()=>{});
-  // Workers do not benefit from retaining a WebSocket between event invocations.
-  // Closing after each transaction frees the outbound slot before Telegram fetch.
+  
+  // 每个事务结束就关闭连接，避免长时间占用 Neon 连接数。
   return {db:pooledDatabase(pool,role,true),close:()=>pool.end()};
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test,before,after } from 'node:test';
-import { localDatabase } from '../scripts/local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { createUser } from '../src/services/identity.js';
 import { asUser } from '../src/db/database.js';
 import { OpenAIResponses,ModelError } from '../src/ai/openai.js';
@@ -19,7 +19,6 @@ import { recoverGeneration } from '../src/jobs/recovery.js';
 
 const now=new Date('2026-09-17T12:00:00Z');
 let db:Awaited<ReturnType<typeof localDatabase>>,quality:QualityInput;
-let counter=50000;
 const limits={monthlyBudgetNanodollars:100_000_000n};
 const classification=(clusterId:string,relevance=80)=>({clusterId,primaryCategory:'technology',secondaryCategories:[],region:null,countries:[],
   importanceScore:60,userRelevanceScore:relevance,confidence:0.8,importanceReason:'Affects access to AI tools.',entities:['OpenAI'],topics:['AI']});
@@ -29,7 +28,7 @@ const response=(extra:Record<string,unknown>={})=>({id:'resp_fixture',model:LUNA
 function fake(generate?:LanguageModel['generate']):LanguageModel {return {model:LUNA_MODEL,generate:generate??(async()=>({
   text:JSON.stringify({stories:quality.candidates.map((c,i)=>classification(c.clusterId,i?90:20))}),
   usage:{inputTokens:100,cachedInputTokens:10,outputTokens:20},requestId:'resp_fixture'}))};}
-const user=()=>createUser(db.owner,String(++counter));
+const user=()=>createUser(db.owner);
 before(async()=>{
   db=await localDatabase();
   for(const [i,title] of ['OpenAI launches Aurora AI model','Coastal flood emergency displaces families'].entries()) {
@@ -142,7 +141,7 @@ test('rankings can finish against immutable evidence after another refresh chang
 
 test('expired generation is terminalized without releasing unknown costs or repeating the model request',async()=>{
   const f=await localDatabase();try {
-    const uid=await createUser(f.owner,'880001'),id=crypto.randomUUID();
+    const uid=await createUser(f.owner),id=crypto.randomUUID();
     await asUser(f.runtime,uid,async tx=>{
       await tx.query(`INSERT INTO job_runs(id,user_id,job_type,occurrence_key,status,attempts,request_key,created_at,updated_at,lease_expires_at)
         VALUES($1::uuid,$2,'news_ranking',$1::text,'running',1,'abandoned',$3,$3,$3)`,[id,uid,now.toISOString()]);
@@ -162,7 +161,7 @@ test('expired generation is terminalized without releasing unknown costs or repe
 
 test('account-wide OpenAI admission is atomic across users and reservations settle to actual estimates',async()=>{
   const f=await localDatabase();try {
-    const alice=await createUser(f.owner,'880002'),bob=await createUser(f.owner,'880003');
+    const alice=await createUser(f.owner),bob=await createUser(f.owner);
     await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',800000,100,10,2)");
     await assert.rejects(()=>f.runtime.query('SELECT * FROM provider_usage_months'));
     await assert.rejects(()=>f.runtime.query('DELETE FROM provider_resource_policies'));
@@ -184,7 +183,7 @@ test('account-wide OpenAI admission is atomic across users and reservations sett
 
 test('provider concurrency, per-user isolation and minute throttling reject before another model call',async()=>{
   const f=await localDatabase();try {
-    const alice=await createUser(f.owner,'880010'),bob=await createUser(f.owner,'880011');
+    const alice=await createUser(f.owner),bob=await createUser(f.owner);
     await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',10000000,100,2,1)");
     let entered1!:()=>void,entered2!:()=>void,release!:()=>void,calls=0;
     const gate=new Promise<void>(r=>{release=r;}),first=new Promise<void>(r=>{entered1=r;}),second=new Promise<void>(r=>{entered2=r;});
@@ -207,7 +206,7 @@ test('provider concurrency, per-user isolation and minute throttling reject befo
 
 test('expired request slots never release the money held for unknown provider usage',async()=>{
   const f=await localDatabase();try {
-    const uid=await createUser(f.owner,'880012');
+    const uid=await createUser(f.owner);
     await f.owner.query("INSERT INTO provider_resource_policies VALUES('openai',800000,100,1,1)");
     let calls=0;
     const provider:LanguageModel={model:LUNA_MODEL,generate:async()=>{calls++;return new Promise(()=>{});}};

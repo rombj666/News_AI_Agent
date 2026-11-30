@@ -1,6 +1,6 @@
 import { access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { localDatabase } from './local-db.js';
+import { localDatabase } from '../src/db/local.js';
 import { asUser } from '../src/db/database.js';
 import { OpenAIResponses, ModelError } from '../src/ai/openai.js';
 import { digestLiveConfig, DigestLiveConfigError } from '../src/digest/live-config.js';
