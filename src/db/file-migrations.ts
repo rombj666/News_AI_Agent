@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import type { Database } from './database.js';
 
+/** 曾在执行后被修改过的迁移：差异已由后面的「没有才加」迁移补齐，所以不再比对校验码。0016 → 0017。不要再往这里加，请新增迁移文件。 */
+const RECONCILED = new Set(['0016_news_feed.sql']);
+
 export type Migration = { name: string; sql: string };
 
 export async function loadMigrations(): Promise<Migration[]> {
@@ -22,7 +25,7 @@ export async function migrate(db: Database, migrations: Migration[]): Promise<st
       const checksum = createHash('sha256').update(migration.sql).digest('hex');
       const existing = await tx.query<{ checksum: string }>('SELECT checksum FROM schema_migrations WHERE name = $1', [migration.name]);
       if (existing.rows[0]) {
-        if (existing.rows[0].checksum !== checksum) throw new Error(`Applied migration changed: ${migration.name}`);
+        if (existing.rows[0].checksum !== checksum && !RECONCILED.has(migration.name)) throw new Error(`Applied migration changed: ${migration.name}`);
         continue;
       }
       await tx.exec(migration.sql);
