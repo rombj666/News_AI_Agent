@@ -86,6 +86,18 @@ const feedDbs = features.feed ? (localStore
 const feedModel = feedDbs ? new OpenAIResponses(env) : null;
 const feed:FeedServices|undefined = feedDbs && feedModel
   ? {generate:cardId=>generateCard(feedDbs.collector,feedModel,cardId,new Date()),model:feedModel} : undefined;
+// 代码比数据库新时直接停止启动：Railway 会保留旧版本继续服务，而不是让推荐流坏掉。
+if (feedDbs && !localStore) {
+  const check = neonDatabase(env.DATABASE_URL!,'news_runtime');
+  try { await check.db.query('SELECT v.seen_at,v.feedback,a.card_id,s.cache_key FROM feed_views v,feed_card_answers a,search_cache s LIMIT 0'); }
+  catch (error) {
+    if (['42703','42P01','42501'].includes((error as {code?:string}).code ?? '')) {
+      console.error('启动失败：数据库结构不是最新。请先在本机运行 npm run db:setup，再重新部署。');
+      process.exit(1);
+    }
+    console.warn('提示：启动时暂时无法检查数据库结构。');
+  } finally { await check.close(); }
+}
 const feedSources = feedDbs ? await enabledSources(30) : [];
 let feedRun:Promise<unknown>|undefined;
 let feedTimer:NodeJS.Timeout|undefined;

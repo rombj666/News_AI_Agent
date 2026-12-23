@@ -4,7 +4,7 @@ import { asUser, type Database } from '../db/database.js';
 import { requestHash } from '../domain/hash.js';
 import { searchText } from '../retrieval/search-articles.js';
 import { CARD_COLUMNS, buildItems, type CardRow, type FeedItem, type ReaderContext } from './feed.js';
-import type { FeedLanguage } from './topics.js';
+import { TOPICS, type FeedLanguage } from './topics.js';
 
 export const SEARCH_CACHE_HOURS = 2;
 /** 新闻池里找到这么多张相关卡片，就不做实时搜索。 */
@@ -37,6 +37,8 @@ export async function writeSearchCache(db: Database, userId: string, key: string
 export async function searchPool(db: Database, userId: string, query: string, reader: ReaderContext, now: Date, limit = 8): Promise<FeedItem[]> {
   const [phrase, words, unsegmented] = searchText(query);
   if (!phrase) return [];
+  const name = query.trim().toLowerCase();
+  const topic = TOPICS.find((t) => [t.id, t.zh, t.en.toLowerCase(), t.ms.toLowerCase()].includes(name))?.id; // 搜「科技 / Technology」这类主题名时，直接给该主题的卡片。
   const rows = (await asUser(db, userId, (tx) => tx.query<CardRow & { ai_served: boolean | null }>(`SELECT ${CARD_COLUMNS},v.ai_served FROM feed_cards c
     LEFT JOIN feed_views v ON v.user_id=$1 AND v.card_id=c.id WHERE c.published_at > $2 ORDER BY c.published_at DESC LIMIT 800`,
   [userId, new Date(+now - 7 * 86400000).toISOString()]))).rows;
@@ -46,7 +48,7 @@ export async function searchPool(db: Database, userId: string, query: string, re
       ...(row.ai_document ? [row.ai_document.zh.headline, row.ai_document.en.headline, row.ai_document.ms.headline] : [])].map(normalize);
     const phraseHit = texts.some((t) => t.includes(` ${phrase} `) || (unsegmented && t.includes(phrase)));
     const wordHits = words.filter((w) => texts.some((t) => t.includes(` ${w} `) || (unsegmented && t.includes(w)))).length;
-    return { row, score: (phraseHit ? 100 : 0) + wordHits * 10 + (row.country === reader.home ? 3 : 0) };
+    return { row, score: (phraseHit ? 100 : 0) + (topic && row.topics.includes(topic) ? 200 : 0) + wordHits * 10 + (row.country === reader.home ? 3 : 0) };
   }).filter((s) => s.score >= Math.max(10, Math.ceil(words.length * 0.6) * 10))
     .sort((a, b) => b.score - a.score || +b.row.published_at - +a.row.published_at).slice(0, limit);
   const cards = scored.map((s) => s.row);

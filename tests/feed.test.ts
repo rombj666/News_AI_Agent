@@ -119,7 +119,7 @@ test('free users get 8 AI cards a day, then plain cards; members get AI cards on
   assert.match(first.items[0]!.headline, /^中文：/);
   const plain = first.items.find((i) => i.kind === 'plain')!;
   assert.match(plain.headline, /^中文/); assert.ok(plain.snippet);
-  const second = await readFeed(db.runtime, free, now);
+  const second = await readFeed(db.runtime, free, now, { exclude: first.items.map((i) => i.id) });
   assert.ok(second.items.every((i) => i.kind === 'plain'));
   assert.ok(second.items.every((i) => !first.items.some((f) => f.id === i.id)), 'no repeats');
   assert.equal(second.exhausted, true, 'Malaysia pool used up, so the world pool fills in');
@@ -263,4 +263,37 @@ test('failed requests log a code but never the error text', async () => {
   const { safeErrorLog } = await import('../src/http/web-api.js');
   const line = safeErrorLog('/api/web/feed/cards/00000000-0000-4000-8000-000000000001', Object.assign(new Error('permission denied: secret text'), { code: '42501' }));
   assert.match(line, /42501/); assert.match(line, /:id/); assert.doesNotMatch(line, /secret/);
+});
+
+test('only cards the reader actually saw are retired, and the feed never goes blank', async () => {
+  const { markSeen } = await import('../src/feed/feed.js');
+  const user = await createUser(db.owner);
+  const first = await readFeed(db.runtime, user, now);
+  const again = await readFeed(db.runtime, user, now);
+  assert.deepEqual(again.items.map((i) => i.id), first.items.map((i) => i.id)); // 重新整理不会丢掉没看过的
+  const next = await readFeed(db.runtime, user, now, { exclude: first.items.map((i) => i.id) });
+  assert.ok(next.items.length && next.items.every((i) => !first.items.some((f) => f.id === i.id)));
+  await markSeen(db.runtime, user, [first.items[0]!.id], now);
+  assert.ok(!(await readFeed(db.runtime, user, now)).items.some((i) => i.id === first.items[0]!.id));
+  for (let page = await readFeed(db.runtime, user, now); !page.replay; page = await readFeed(db.runtime, user, now)) await markSeen(db.runtime, user, page.items.map((i) => i.id), now);
+  const replay = await readFeed(db.runtime, user, now);
+  assert.equal(replay.replay, true); assert.ok(replay.items.length > 0);
+});
+
+test('reloading does not charge the AI allowance twice', async () => {
+  await db.owner.query(`UPDATE feed_cards SET ai_status='ready',ai_document=$1::jsonb`, [JSON.stringify({ topics: ['economy'], zh: card('中文标题'), en: card('English title'), ms: card('Tajuk BM') })]);
+  const user = await createUser(db.owner);
+  const first = await readFeed(db.runtime, user, now);
+  const again = await readFeed(db.runtime, user, now);
+  const ai = (page: typeof first) => page.items.filter((i) => i.kind === 'ai').map((i) => i.id);
+  assert.equal(ai(first).length, 8); assert.deepEqual(ai(again), ai(first));
+});
+
+test('searching a topic name finds cards on that topic', async () => {
+  const { searchPool } = await import('../src/feed/search.js');
+  const { readerContext } = await import('../src/feed/feed.js');
+  const user = await createUser(db.owner);
+  await db.owner.query("UPDATE feed_cards SET topics='{technology}' WHERE id IN (SELECT id FROM feed_cards ORDER BY id LIMIT 4)");
+  const reader = await readerContext(db.runtime, user, now);
+  for (const q of ['Technology', '科技', 'Teknologi']) assert.equal((await searchPool(db.runtime, user, q, reader, now)).filter((c) => c.topics.includes('technology')).length, 4);
 });

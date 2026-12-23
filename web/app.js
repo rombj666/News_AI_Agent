@@ -408,7 +408,7 @@ function feedPage(topic) {
 function tailState() {
   const feed = state.feed;
   if (feed.error) return `<div class="center-state light"><p>${esc(errorText(feed.error))}</p><button class="btn btn-yellow" data-act="feed-retry">${t('feed.retry')}</button></div>`;
-  if (feed.done && !feed.items.length) return `<div class="center-state light"><p>${t('feed.empty')}</p></div>`;
+  if (feed.done && !feed.items.length) return `<div class="center-state light"><p>${t(feed.topic ? 'feed.emptyTopic' : 'feed.empty')}</p></div>`;
   if (feed.done) return endSlide(true);
   return `<div class="center-state light"><span class="spinner" aria-hidden="true"></span><p>${t('feed.loading')}</p></div>`;
 }
@@ -462,10 +462,25 @@ function watchReel(reel) {
       if (!entry.isIntersecting) continue;
       if (entry.target.id === 'reel-tail') { loadMoreFeed(); continue; }
       state.feed.index = Number(entry.target.dataset.slide);
+      markSeen(state.feed.items[state.feed.index]?.item);
       if (state.feed.index >= state.feed.items.length - 3) loadMoreFeed();
     }
   }, {root: reel, threshold: 0.6});
   reel.querySelectorAll('.slide, #reel-tail').forEach(node => reelObserver.observe(node));
+}
+/** 真的滑到才算看过；攒一秒一起送，失败也不影响阅读。 */
+const seenQueue = new Set();
+let seenTimer;
+function markSeen(item) {
+  if (!item || item.seen) return;
+  item.seen = true;
+  seenQueue.add(item.id);
+  clearTimeout(seenTimer);
+  seenTimer = setTimeout(() => {
+    const ids = [...seenQueue].slice(0, 50);
+    seenQueue.clear();
+    api('/feed/seen', {ids}).catch(() => {});
+  }, 1000);
 }
 async function loadMoreFeed() {
   const feed = state.feed;
@@ -474,11 +489,12 @@ async function loadMoreFeed() {
   feed.error = null;
   const before = feed.items.length;
   try {
-    const result = await api('/feed' + (feed.topic ? '?topic=' + encodeURIComponent(feed.topic) : ''));
+    const exclude = feed.items.flatMap(entry => entry.item ? [entry.item.id] : []).slice(-400);
+    const result = await api('/feed', {exclude, ...(feed.topic ? {topic: feed.topic} : {})});
     if (state.feed !== feed) return;
     feed.plan = result.plan;
     const added = [];
-    if (result.exhausted && !feed.endShown && feed.items.length && result.items.length) { feed.endShown = true; added.push({type: 'end'}); }
+    if (!feed.endShown && result.items.length && (result.replay || (result.exhausted && feed.items.length))) { feed.endShown = true; added.push({type: 'end'}); }
     for (const item of result.items) {
       if (item.kind === 'plain' && result.plan === 'free' && !feed.upsellShown) { feed.upsellShown = true; added.push({type: 'upsell'}); }
       added.push({type: 'item', item});
@@ -497,8 +513,11 @@ function appendSlides(feed, from) {
   const reel = root.querySelector('#reel');
   const tail = reel?.querySelector('#reel-tail');
   if (!reel || !tail || state.feed !== feed) return;
+  // 新卡片插在「加载中」前面时，浏览器会跟着「加载中」往下跳，造成自动一直加载；所以要停在原来的位置。
+  const position = reel.scrollTop;
   tail.insertAdjacentHTML('beforebegin', feed.items.slice(from).map((entry, i) => slide(entry, from + i)).join(''));
   tail.innerHTML = tailState();
+  if (Math.abs(reel.scrollTop - position) > 1) reel.scrollTop = position;
   watchReel(reel);
 }
 function feedItem(id) {
@@ -689,13 +708,14 @@ function searchResults() {
   const s = state.search;
   const result = s.result;
   const elapsed = ((s.finished || performance.now()) - s.started) / 1000;
+  const cards = result?.cards ?? s.error?.data?.cards ?? [];
   const status = s.running
     ? `<p class="search-status"><span class="spinner small" aria-hidden="true"></span>${t(s.stage === 'generation' ? 'search.writing' : s.related.length ? 'search.related' : 'search.finding')} · ${t('search.elapsed', {s: elapsed.toFixed(1)})}</p>`
     : s.error ? `<p class="search-status warn">${esc(errorText(s.error))}</p>`
       : result?.source === 'cache' ? `<p class="search-status ok">${t('search.fromCache')}</p>`
         : result?.source === 'pool' ? `<p class="search-status ok">${t('search.fromPool')}</p>`
+          : result?.warning === 'FRESH_SEARCH_NOT_CONFIGURED' ? ''
           : result?.warning ? `<p class="search-status warn">${esc(errorText(result.warning))}</p>` : '';
-  const cards = result?.cards ?? s.error?.data?.cards ?? [];
   const briefing = result?.briefing ? briefingHtml(result.briefing, elapsed) : '';
   const related = result?.related ?? s.related;
   const nothing = !s.running && !briefing && !cards.length && !related.length;

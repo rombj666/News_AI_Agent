@@ -89,50 +89,61 @@ export async function buildItems(db: Database, userId: string, cards: CardRow[],
 }
 
 export async function readFeed(db: Database, userId: string, now: Date,
-  options: { limit?: number; generate?: CardGenerator; maxOnDemand?: number; onDemandMs?: number; topic?: string } = {}) {
+  options: { limit?: number; generate?: CardGenerator; maxOnDemand?: number; onDemandMs?: number; topic?: string; exclude?: string[] } = {}) {
   const limit = Math.min(20, Math.max(1, options.limit ?? 10));
   const topic = options.topic && (TOPIC_IDS as string[]).includes(options.topic) ? options.topic : null;
   const reader = await readerContext(db, userId, now);
   let aiRemaining = reader.aiRemaining;
 
   // 先看自己国家近 72 小时；不够再放宽到两个新闻池、7 天内。
-  const load = (countries: string[], hours: number) => asUser(db, userId, (tx) => tx.query<CardRow>(`SELECT ${CARD_COLUMNS} FROM feed_cards c
+  // 「看过」= 用户真的滑到那张卡片（seen_at）；只是预先送到手机的不算。exclude 是这次打开已经在手机上的卡片。
+  type Candidate = CardRow & { ai_served: boolean | null; saved_at: Date | null; feedback: 'more' | 'less' | null };
+  const exclude = options.exclude ?? [];
+  const load = (countries: string[], hours: number, seen: boolean) => asUser(db, userId, (tx) => tx.query<Candidate>(`SELECT ${CARD_COLUMNS},
+      v.ai_served,v.saved_at,v.feedback FROM feed_cards c LEFT JOIN feed_views v ON v.user_id=$1 AND v.card_id=c.id
     WHERE c.country = ANY($2::text[]) AND c.published_at > $3 AND c.published_at <= $4 AND ($5::text IS NULL OR $5 = ANY(c.topics))
-      AND NOT EXISTS (SELECT 1 FROM feed_views v WHERE v.user_id=$1 AND v.card_id=c.id)
-    ORDER BY c.published_at DESC LIMIT 300`, [userId, countries, new Date(+now - hours * 3600000).toISOString(), now.toISOString(), topic]));
-  const usable = (rows: CardRow[]) => rows.filter((c) => !c.topics.some((t) => reader.weights.get(t) === 0)
+      AND (v.seen_at IS NOT NULL) = $6::boolean AND NOT (c.id = ANY($7::uuid[]))
+    ORDER BY c.published_at DESC LIMIT 300`, [userId, countries, new Date(+now - hours * 3600000).toISOString(), now.toISOString(), topic, seen, exclude]));
+  const usable = (rows: Candidate[]) => rows.filter((c) => !c.topics.some((t) => reader.weights.get(t) === 0)
     && !reader.excluded.some((e) => c.original_title.toLowerCase().includes(e) || c.topics.includes(e)))
     .sort((a, b) => rank(b, reader, now) - rank(a, reader, now));
-  let picked = usable((await load([reader.home], 72)).rows).slice(0, limit);
+  let picked = usable((await load([reader.home], 72, false)).rows).slice(0, limit);
   const exhausted = picked.length < limit;
   if (exhausted) {
-    const more = usable((await load(['MY', 'WORLD'], 24 * 7)).rows).filter((c) => !picked.some((p) => p.id === c.id));
+    const more = usable((await load(['MY', 'WORLD'], 24 * 7, false)).rows).filter((c) => !picked.some((p) => p.id === c.id));
     picked = [...picked, ...more.slice(0, limit - picked.length)];
   }
+  // 没看过的都看完了：重新给看过的，推荐流不会变成空白。
+  const replay = !picked.length;
+  if (replay) picked = usable((await load(['MY', 'WORLD'], 24 * 7, true)).rows).slice(0, limit);
 
   // AI 卡片：还有额度才给；还没生成的，最多当场生成 maxOnDemand 张（等几秒），其余这次先给普通卡片。
   let onDemand = options.generate ? Math.max(0, options.maxOnDemand ?? 2) : 0;
   // 当场生成总共最多等 onDemandMs；超时就先给普通卡片，生成会在后台继续，之后的人直接用。
   const deadline = Date.now() + (options.onDemandMs ?? 8000);
   const aiIds = new Set<string>();
+  const paid = new Set<string>(); // 以前已经给过 AI 版的卡片，不再扣额度。
   for (const card of picked) {
-    if (aiRemaining <= 0) break;
+    if (card.ai_served && card.ai_status === 'ready' && card.ai_document) { aiIds.add(card.id); paid.add(card.id); continue; }
+    if (aiRemaining <= 0) continue;
     if (card.ai_status === 'ready' && card.ai_document) { aiIds.add(card.id); aiRemaining--; continue; }
     if (card.ai_status === 'pending' && onDemand > 0 && options.generate && Date.now() < deadline) {
       onDemand--;
       if (await refreshIfGenerated(db, userId, card, options.generate, deadline - Date.now())) { aiIds.add(card.id); aiRemaining--; }
     }
   }
-  if (aiIds.size && !(await consumeQuota(db, userId, 'ai_card', reader.plan, reader.day, aiIds.size))) {
-    aiIds.clear(); // 并发请求刚好用完额度：这次全部给普通卡片。
+  const charge = [...aiIds].filter((id) => !paid.has(id));
+  if (charge.length && !(await consumeQuota(db, userId, 'ai_card', reader.plan, reader.day, charge.length))) {
+    charge.forEach((id) => aiIds.delete(id)); // 并发请求刚好用完额度：这次给普通卡片。
     aiRemaining = 0;
   }
-  await asUser(db, userId, async (tx) => {
-    for (const card of picked) await tx.query(`INSERT INTO feed_views(user_id,card_id,served_at,ai_served) VALUES($1,$2,$3,$4)
-      ON CONFLICT(user_id,card_id) DO NOTHING`, [userId, card.id, now.toISOString(), aiIds.has(card.id)]);
-  });
-  const items = await buildItems(db, userId, picked, aiIds, reader);
-  return { items, plan: reader.plan, language: reader.lang, country: reader.home, topic, exhausted,
+  if (picked.length) await asUser(db, userId, (tx) => tx.query(`INSERT INTO feed_views(user_id,card_id,served_at,ai_served)
+    SELECT $1,x.id,$3,x.ai FROM unnest($2::uuid[],$4::boolean[]) AS x(id,ai)
+    ON CONFLICT(user_id,card_id) DO UPDATE SET ai_served=feed_views.ai_served OR EXCLUDED.ai_served`,
+  [userId, picked.map((c) => c.id), now.toISOString(), picked.map((c) => aiIds.has(c.id))]));
+  const items = await buildItems(db, userId, picked, aiIds, reader,
+    new Map(picked.map((c) => [c.id, { saved: Boolean(c.saved_at), feedback: c.feedback ?? null }])));
+  return { items, plan: reader.plan, language: reader.lang, country: reader.home, topic, exhausted, replay,
     aiRemaining: aiRemaining === Infinity ? null : aiRemaining };
 }
 
@@ -149,4 +160,10 @@ export async function refreshIfGenerated(db: Database, userId: string, card: Car
   if (!fresh?.ai_document) return false;
   card.ai_document = fresh.ai_document; card.ai_status = 'ready'; card.title_translations = fresh.title_translations;
   return true;
+}
+
+/** 用户真的滑到了这些卡片：以后不再推荐。只更新已经送给这位用户的卡片。 */
+export async function markSeen(db: Database, userId: string, cardIds: string[], now: Date): Promise<void> {
+  await asUser(db, userId, (tx) => tx.query('UPDATE feed_views SET seen_at=$3 WHERE user_id=$1 AND card_id = ANY($2::uuid[]) AND seen_at IS NULL',
+    [userId, cardIds, now.toISOString()]));
 }

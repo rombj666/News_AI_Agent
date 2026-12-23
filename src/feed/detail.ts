@@ -46,8 +46,9 @@ export async function cardDetail(db: Database, userId: string, cardId: string, n
     else if (await consumeQuota(db, userId, 'ai_card', reader.plan, reader.day)) ai = true;
     else aiLocked = true;
   }
-  await asUser(db, userId, (tx) => tx.query(`INSERT INTO feed_views(user_id,card_id,served_at,ai_served) VALUES($1,$2,$3,$4)
-    ON CONFLICT(user_id,card_id) DO UPDATE SET ai_served=feed_views.ai_served OR EXCLUDED.ai_served`, [userId, cardId, now.toISOString(), ai]));
+  await asUser(db, userId, (tx) => tx.query(`INSERT INTO feed_views(user_id,card_id,served_at,ai_served,seen_at) VALUES($1,$2,$3,$4,$3)
+    ON CONFLICT(user_id,card_id) DO UPDATE SET ai_served=feed_views.ai_served OR EXCLUDED.ai_served,
+      seen_at=COALESCE(feed_views.seen_at,EXCLUDED.seen_at)`, [userId, cardId, now.toISOString(), ai]));
   const [item] = await buildItems(db, userId, [card], new Set(ai ? [card.id] : []), reader,
     new Map([[card.id, { saved: Boolean(view?.saved_at), feedback: view?.feedback ?? null }]]), true);
   return { item: item!, aiLocked, plan: reader.plan,

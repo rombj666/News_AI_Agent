@@ -18,7 +18,7 @@ import type { Digest } from '../digest/types.js';
 import { hasSupportedNumbers } from '../digest/grounding.js';
 import { safeImageUrl } from '../retrieval/images.js';
 import { relatedNews, searchable, searchScore, searchText, minimumScore } from '../retrieval/search-articles.js';
-import { readFeed, readerContext, type CardGenerator } from '../feed/feed.js';
+import { readFeed, readerContext, markSeen, type CardGenerator } from '../feed/feed.js';
 import { askCard, cardDetail, savedCards, setFeedback, setSaved, PRESETS } from '../feed/detail.js';
 import { searchKey, readSearchCache, writeSearchCache, searchPool, POOL_ENOUGH } from '../feed/search.js';
 import type { LanguageModel } from '../domain/ports.js';
@@ -181,6 +181,16 @@ export async function webRoute(request:Request,path:string,db:Database,scope:Sco
   }
   if (method !== 'POST') return [404,{error:'NOT_FOUND'}] as const;
   const body = await readJSON(request);
+  if (path === '/feed') {
+    if (!feed) return [503,{error:'FEED_NOT_CONFIGURED'}] as const;
+    const input = z.object({topic:z.string().max(40).optional(),exclude:z.array(uuidSchema).max(400).default([])}).strict().parse(body);
+    return [200,await readFeed(db,userId,new Date(),{exclude:input.exclude,...(feed.generate ? {generate:feed.generate} : {}),...(input.topic ? {topic:input.topic} : {})})] as const;
+  }
+  if (path === '/feed/seen') {
+    const input = z.object({ids:z.array(uuidSchema).min(1).max(50)}).strict().parse(body);
+    await markSeen(db,userId,input.ids,new Date());
+    return [200,{ok:true}] as const;
+  }
   const cardPost = cardPath.exec(path);
   if (cardPost?.[2] === '/save') {
     const input = z.object({saved:z.boolean()}).strict().parse(body);
