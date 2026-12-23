@@ -180,6 +180,8 @@ export async function translateTitles(collector: Database, model: LanguageModel,
 /** 每天预先生成最热门的卡片（每国 DAILY_PREGENERATE 张），每轮最多 maxPerRun 张。 */
 export async function pregenerateCards(collector: Database, model: LanguageModel, now: Date, maxPerRun = 6): Promise<number> {
   let made = 0;
+  // 一轮要跑好几分钟，所以每张卡片用「当下」的时间算租约和截止时间，而不是这一轮开始的时间。
+  const started = Date.now();
   for (const country of ['MY', 'WORLD'] as const) {
     const ready = await collector.query<{ n: number }>(`SELECT count(*)::integer AS n FROM feed_cards WHERE country=$1 AND ai_status='ready'
       AND ai_generated_at >= ($2::date - interval '8 hours')`, [country, myDay(now)]);
@@ -188,7 +190,7 @@ export async function pregenerateCards(collector: Database, model: LanguageModel
     const pending = await collector.query<{ id: string }>(`SELECT id FROM feed_cards WHERE country=$1 AND ai_status='pending'
       AND published_at > $2 ORDER BY hot_score DESC, published_at DESC LIMIT $3`, [country, new Date(+now - 36 * 3600000).toISOString(), room]);
     for (const { id } of pending.rows) {
-      const outcome = await generateCard(collector, model, id, now);
+      const outcome = await generateCard(collector, model, id, new Date(+now + Date.now() - started));
       if (outcome === 'ready') made++;
       if (outcome === 'budget' || outcome === 'capped') return made;
     }

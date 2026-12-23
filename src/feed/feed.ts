@@ -89,7 +89,7 @@ export async function buildItems(db: Database, userId: string, cards: CardRow[],
 }
 
 export async function readFeed(db: Database, userId: string, now: Date,
-  options: { limit?: number; generate?: CardGenerator; maxOnDemand?: number; topic?: string } = {}) {
+  options: { limit?: number; generate?: CardGenerator; maxOnDemand?: number; onDemandMs?: number; topic?: string } = {}) {
   const limit = Math.min(20, Math.max(1, options.limit ?? 10));
   const topic = options.topic && (TOPIC_IDS as string[]).includes(options.topic) ? options.topic : null;
   const reader = await readerContext(db, userId, now);
@@ -112,13 +112,15 @@ export async function readFeed(db: Database, userId: string, now: Date,
 
   // AI 卡片：还有额度才给；还没生成的，最多当场生成 maxOnDemand 张（等几秒），其余这次先给普通卡片。
   let onDemand = options.generate ? Math.max(0, options.maxOnDemand ?? 2) : 0;
+  // 当场生成总共最多等 onDemandMs；超时就先给普通卡片，生成会在后台继续，之后的人直接用。
+  const deadline = Date.now() + (options.onDemandMs ?? 8000);
   const aiIds = new Set<string>();
   for (const card of picked) {
     if (aiRemaining <= 0) break;
     if (card.ai_status === 'ready' && card.ai_document) { aiIds.add(card.id); aiRemaining--; continue; }
-    if (card.ai_status === 'pending' && onDemand > 0 && options.generate) {
+    if (card.ai_status === 'pending' && onDemand > 0 && options.generate && Date.now() < deadline) {
       onDemand--;
-      if (await refreshIfGenerated(db, userId, card, options.generate)) { aiIds.add(card.id); aiRemaining--; }
+      if (await refreshIfGenerated(db, userId, card, options.generate, deadline - Date.now())) { aiIds.add(card.id); aiRemaining--; }
     }
   }
   if (aiIds.size && !(await consumeQuota(db, userId, 'ai_card', reader.plan, reader.day, aiIds.size))) {
@@ -135,8 +137,13 @@ export async function readFeed(db: Database, userId: string, now: Date,
 }
 
 /** 当场生成一张卡片；成功就把新内容放回 card。 */
-export async function refreshIfGenerated(db: Database, userId: string, card: CardRow, generate: CardGenerator): Promise<boolean> {
-  if (await generate(card.id).catch(() => 'failed') !== 'ready') return false;
+export async function refreshIfGenerated(db: Database, userId: string, card: CardRow, generate: CardGenerator, waitMs?: number): Promise<boolean> {
+  const work = generate(card.id).catch(() => 'failed');
+  let timer: NodeJS.Timeout | undefined;
+  const outcome = waitMs === undefined ? await work
+    : await Promise.race([work, new Promise<string>((resolve) => { timer = setTimeout(() => resolve('timeout'), waitMs); })]);
+  clearTimeout(timer);
+  if (outcome !== 'ready') return false;
   const fresh = (await asUser(db, userId, (tx) => tx.query<{ ai_document: CardDocument | null; title_translations: Record<string, string> }>(
     "SELECT ai_document,title_translations FROM feed_cards WHERE id=$1 AND ai_status='ready'", [card.id]))).rows[0];
   if (!fresh?.ai_document) return false;

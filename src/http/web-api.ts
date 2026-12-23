@@ -310,6 +310,14 @@ export async function webRoute(request:Request,path:string,db:Database,scope:Sco
   return [404,{error:'NOT_FOUND'}] as const;
 }
 
+/** 日志只写路径、错误类型和代码；不写 message 原文，因为数据库错误里可能有 SQL 或私人数据。 */
+export function safeErrorLog(path:string,error:unknown):string {
+  const e = (error && typeof error === 'object' ? error : {}) as Record<string,unknown>;
+  const pick = (value:unknown) => typeof value === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(value) ? value : undefined;
+  return 'WEB_API_FAILED '+JSON.stringify({path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi,':id'),name:pick(e.name),
+    code:pick(e.code) ?? pick(e.message),table:pick(e.table),column:pick(e.column),routine:pick(e.routine)});
+}
+
 export type WebIdentity = {uid:string;emailVerified:boolean};
 const searchStreamType = 'application/x-ndjson';
 
@@ -327,6 +335,7 @@ function streamSearch(headers:Headers,run:(preview:SearchPreview)=>Promise<reado
           send({type:'result',result});
         } catch (error) {
           const invalid = error instanceof z.ZodError || (error instanceof Error && error.message === 'INVALID_BODY');
+          if (!invalid) console.error(safeErrorLog('/news/search',error));
           send({type:'result',result:{error:invalid?'INVALID_INPUT':'SERVICE_UNAVAILABLE'}});
         } finally {
           await close().catch(()=>{});
@@ -373,6 +382,7 @@ export async function webRequest(request:Request,env:ProductionEnv,appOrigin:str
   } catch (error) {
     if (error instanceof z.ZodError || (error instanceof Error && error.message === 'INVALID_BODY')) return json(400,{error:'INVALID_INPUT'});
     if (error instanceof DomainError) return json(error.code === 'NOT_FOUND' ? 404 : error.code === 'FORBIDDEN' ? 403 : 409,{error:error.code});
+    console.error(safeErrorLog(new URL(request.url).pathname,error));
     return json(503,{error:'SERVICE_UNAVAILABLE'});
   }
 }

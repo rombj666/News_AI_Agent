@@ -249,3 +249,18 @@ test('search uses the shared cache, then the news pool, before any paid live sea
   assert.equal((fresh as { source: string }).source, 'live');
   assert.equal(live, 1);
 });
+
+test('a slow AI provider never holds up the feed; the reader gets plain cards instead', async () => {
+  const user = await createUser(db.owner);
+  await db.owner.query("UPDATE feed_cards SET ai_status='pending',ai_document=NULL");
+  const started = Date.now();
+  const page = await readFeed(db.runtime, user, now, { generate: () => new Promise((resolve) => setTimeout(() => resolve('ready'), 3000)), onDemandMs: 100 });
+  assert.ok(Date.now() - started < 2500);
+  assert.ok(page.items.length > 0 && page.items.every((item) => item.kind === 'plain'));
+});
+
+test('failed requests log a code but never the error text', async () => {
+  const { safeErrorLog } = await import('../src/http/web-api.js');
+  const line = safeErrorLog('/api/web/feed/cards/00000000-0000-4000-8000-000000000001', Object.assign(new Error('permission denied: secret text'), { code: '42501' }));
+  assert.match(line, /42501/); assert.match(line, /:id/); assert.doesNotMatch(line, /secret/);
+});

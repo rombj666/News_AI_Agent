@@ -98,7 +98,7 @@ function startFeedCycle() {
 
 // ---- 5. 本地开发时顺便托管前端文件 ----
 const staticFiles = new Map([
-  ['/','index.html'], ['/index.html','index.html'], ['/app.js','app.js'], ['/app.css','app.css'],
+  ['/','index.html'], ['/index.html','index.html'], ['/app.js','app.js'], ['/app.css','app.css'], ['/i18n.js','i18n.js'],
   ['/firebase-config.js','firebase-config.js'], ['/firebase-messaging-sw.js','firebase-messaging-sw.js'],
   ['/manifest.webmanifest','manifest.webmanifest'], ['/icon.svg','icon.svg'],
 ]);

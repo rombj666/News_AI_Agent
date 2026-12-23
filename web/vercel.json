@@ -20,7 +20,7 @@
       ]
     },
     {
-      "source": "/(app.js|app.css|firebase-config.js|firebase-messaging-sw.js|index.html)",
+      "source": "/(app.js|app.css|i18n.js|firebase-config.js|firebase-messaging-sw.js|index.html)",
       "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
     }
   ]
