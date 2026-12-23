@@ -87,6 +87,13 @@ export async function localDatabase(dataDir?: string) {
       GRANT SELECT, INSERT, UPDATE ON scheduled_collection_batches TO news_collector;
       GRANT SELECT, INSERT, UPDATE ON news_now_runs TO news_runtime;
       GRANT SELECT, INSERT, UPDATE, DELETE ON web_story_activity, web_push_devices, web_push_deliveries TO news_runtime;
+      GRANT SELECT, INSERT, UPDATE ON feed_cards TO news_collector;
+      GRANT SELECT ON feed_cards TO news_runtime;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON feed_views, daily_quota_usage, quota_requests TO news_runtime;
+      GRANT SELECT ON user_entitlements TO news_runtime;
+      GRANT SELECT ON articles, sources, article_retrievals, retrieval_runs TO news_collector;
+      GRANT SELECT, INSERT ON feed_card_answers TO news_runtime;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON search_cache TO news_runtime;
     `);
     const runtime: Database = {
       query: <T>(sql: string, params?: unknown[]) => runtime.transaction((tx) => tx.query<T>(sql, params)),

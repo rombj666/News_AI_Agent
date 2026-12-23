@@ -54,7 +54,22 @@ git push -u origin web-launch
 
 4. 它会打印三条连接串的格式。把 `<密码>` 换成你刚才生成的密码，填回 `.env` 的 `DATABASE_URL`、`COLLECTOR_DATABASE_URL`、`QUALITY_DATABASE_URL`，**再运行一次** `npm run db:setup`。
 
-**检查**：第二次运行最后出现三行 `✓ … 可以正常使用`。
+**检查**：第二次运行最后出现三行 `✓ … 检查通过`。
+
+> 以后再运行 `npm run db:setup`（例如有新的数据库迁移）**不会换密码**，Railway 里的连接串不用改。要换某个密码时，才在 `.env` 填对应的 `DB_*_PASSWORD`。
+
+### 2.3 设置全站开销上限（推荐流和搜索都需要）
+
+Neon → SQL Editor 运行（目前：OpenAI 每月 $20、Brave 每月 $15）：
+
+```sql
+INSERT INTO provider_resource_policies VALUES
+  ('openai', 20000000000, 60, 4, 2),
+  ('brave',  15000000000, 50, 2, 1)
+ON CONFLICT (provider) DO UPDATE SET monthly_budget_nanodollars = EXCLUDED.monthly_budget_nanodollars;
+```
+
+到了上限，系统会自动停止付费调用：推荐流改给普通卡片，搜索会提示暂时不可用。
 
 > 如果出现「数据库里已有 users 表，但没有迁移记录」：说明这个数据库被别的方式建过表。为避免覆盖，请在 Neon 新建一个分支或数据库，用它的 owner 连接串重来。
 
@@ -72,7 +87,8 @@ git push -u origin web-launch
 3. 服务 → **Variables**，照 `.env.example` 填：
    - 必填【A】：`NEON_AUTH_BASE_URL`、`NEON_AUTH_COOKIE_SECRET`、`NEON_AUTH_ORIGIN`（= Vercel 网址，例如 `https://ai-news-agent.vercel.app`）
    - 必填【B】：`DATABASE_URL`
-   - 要 AI 问答再加【C】；要即时搜索再加【D】和【B】的另外两条连接串；要推送再加【E】
+   - **推荐流（核心）**：加 `FEED_ENABLED=YES`、`OPENAI_API_KEY`，以及【B】的另外两条连接串 `COLLECTOR_DATABASE_URL`、`QUALITY_DATABASE_URL`
+   - 要 AI 问答再加【C】；要即时搜索再加【D】；要推送再加【E】
    - **不要**把【G】（owner 连接串、角色密码）放到 Railway
 4. 重新部署（Deploy）。
 

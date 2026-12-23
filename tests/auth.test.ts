@@ -63,7 +63,8 @@ test('first Neon login creates an isolated web account and can load its own home
     const request = (route:string) => webRequest(new Request(local+'/api/web/'+route),env,local,identity,connection.runtime);
     const session = await request('session');
     assert.equal(session.status,200);
-    assert.deepEqual(await session.json(),{admin:false,push:false,ai:false,fresh:false});
+    assert.deepEqual(await session.json(),{admin:false,push:false,ai:false,fresh:false,feed:false,plan:'free',
+      limits:{search:1,ask:3,ai_card:8},used:{search:0,ask:0,ai_card:0}});
     assert.deepEqual(await (await request('latest')).json(),{digest:null});
     assert.equal((await request('preferences')).status,200);
     const operations:string[] = [];
@@ -78,7 +79,7 @@ test('first Neon login creates an isolated web account and can load its own home
         return null;
       });
       assert.equal(response.status,200);
-      assert.deepEqual(await response.json(),{digestId:null,warning:null,related:[]});
+      assert.deepEqual(await response.json(),{digestId:null,warning:null,source:'live',cards:[],related:[]});
     }
     assert.equal(operations[0],operations[1]);
     const userId = await provisionWebUser(connection.runtime,env.NEON_AUTH_BASE_URL,'auth-fixture');
@@ -110,7 +111,7 @@ test('web news stream sends cached results before the AI job completes', async (
     assert.deepEqual(await event(),{type:'preview',stage:'sources',related:[]});
     release();
     assert.deepEqual(await event(),{type:'preview',stage:'generation',related:[]});
-    assert.deepEqual(await event(),{type:'result',result:{digestId:null,warning:null,related:[]}});
+    assert.deepEqual(await event(),{type:'result',result:{digestId:null,warning:null,source:'live',cards:[],related:[]}});
     assert.equal((await reader.read()).done,true);
   } finally {
     release();

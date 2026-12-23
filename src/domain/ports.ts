@@ -22,6 +22,8 @@ export interface RetrievalRequest {
   limit: number;
   signal: AbortSignal;
   searchIndex?: 'headline' | 'archive-news';
+  /** Brave 搜索的国家：MY = 只找马来西亚相关，ALL = 全世界。 */
+  country?: 'MY' | 'ALL';
   etag?: string;
   lastModified?: string;
 }

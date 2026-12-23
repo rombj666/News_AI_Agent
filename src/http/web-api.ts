@@ -18,6 +18,15 @@ import type { Digest } from '../digest/types.js';
 import { hasSupportedNumbers } from '../digest/grounding.js';
 import { safeImageUrl } from '../retrieval/images.js';
 import { relatedNews, searchable, searchScore, searchText, minimumScore } from '../retrieval/search-articles.js';
+import { readFeed, readerContext, type CardGenerator } from '../feed/feed.js';
+import { askCard, cardDetail, savedCards, setFeedback, setSaved, PRESETS } from '../feed/detail.js';
+import { searchKey, readSearchCache, writeSearchCache, searchPool, POOL_ENOUGH } from '../feed/search.js';
+import type { LanguageModel } from '../domain/ports.js';
+import { PLAN_LIMITS, consumeQuota, localDay, quotaUsage, refundQuota, userPlan } from '../feed/quota.js';
+
+/** 推荐流需要的后台服务（按需生成卡片）。未启用推荐流时为 undefined。 */
+export type FeedServices = { generate?: CardGenerator; model?: LanguageModel };
+const cardPath = /^\/feed\/cards\/([0-9a-f-]{36})(\/(?:save|feedback|ask))?$/;
 
 const story = z.object({digestId:uuidSchema,position:z.number().int().min(1).max(30)});
 const tokenShape = z.object({token:z.string().min(16).max(4096).regex(/^[A-Za-z0-9_:.-]+$/)});
@@ -50,14 +59,28 @@ export async function readJSON(request:Request): Promise<unknown> {
   finally { reader.releaseLock(); }
 }
 
-export async function webRoute(request:Request,path:string,db:Database,scope:Scope,env:ProductionEnv,freshNews?:NewsNowHandler,preview?:SearchPreview) {
+export async function webRoute(request:Request,path:string,db:Database,scope:Scope,env:ProductionEnv,freshNews?:NewsNowHandler,preview?:SearchPreview,feed?:FeedServices) {
   const {userId,admin} = scope;
   const query = <T = Record<string,unknown>>(sql:string, params:unknown[] = []) =>
     asUser(db,userId,tx => tx.query<T>(sql,[userId,...params]));
   if (!(await query("SELECT id FROM users WHERE id=$1 AND status='active'")).rows.length) return [403,{error:'ACCOUNT_UNAVAILABLE'}] as const;
   const method = request.method;
   if (method === 'GET') {
-    if (path === '/session') return [200,{admin,push:firebasePushConfigured(env),ai:env.WEB_AI_ENABLED === 'YES',fresh:Boolean(freshNews)}] as const;
+    if (path === '/session') {
+      const now = new Date();
+      const plan = await userPlan(db,userId,now);
+      const day = localDay(now,(await readPreferences(db,userId)).document.timezone);
+      return [200,{admin,push:firebasePushConfigured(env),ai:env.WEB_AI_ENABLED === 'YES' || Boolean(feed?.model),fresh:Boolean(freshNews),feed:Boolean(feed),
+        plan,limits:PLAN_LIMITS[plan],used:await quotaUsage(db,userId,day)}] as const;
+    }
+    if (path === '/feed') {
+      if (!feed) return [503,{error:'FEED_NOT_CONFIGURED'}] as const;
+      const topic = new URL(request.url).searchParams.get('topic') ?? undefined;
+      return [200,await readFeed(db,userId,new Date(),{...(feed.generate ? {generate:feed.generate} : {}),...(topic ? {topic} : {})})] as const;
+    }
+    if (path === '/feed/saved') return [200,{items:await savedCards(db,userId,new Date())}] as const;
+    const cardGet = cardPath.exec(path);
+    if (cardGet && !cardGet[2]) return [200,await cardDetail(db,userId,cardGet[1]!,new Date(),feed?.generate)] as const;
     if (path === '/latest') {
       const digest = await latestDigest(db,userId);
       if (!digest) return [200,{digest:null}] as const;
@@ -158,10 +181,46 @@ export async function webRoute(request:Request,path:string,db:Database,scope:Sco
   }
   if (method !== 'POST') return [404,{error:'NOT_FOUND'}] as const;
   const body = await readJSON(request);
+  const cardPost = cardPath.exec(path);
+  if (cardPost?.[2] === '/save') {
+    const input = z.object({saved:z.boolean()}).strict().parse(body);
+    await setSaved(db,userId,cardPost[1]!,input.saved,new Date());
+    return [200,{ok:true}] as const;
+  }
+  if (cardPost?.[2] === '/feedback') {
+    const input = z.object({feedback:z.enum(['more','less']).nullable()}).strict().parse(body);
+    await setFeedback(db,userId,cardPost[1]!,input.feedback,new Date());
+    return [200,{ok:true}] as const;
+  }
+  if (cardPost?.[2] === '/ask') {
+    const input = z.object({requestId:uuidSchema,question:z.string().trim().min(1).max(300).optional(),
+      preset:z.enum(Object.keys(PRESETS) as ['simple','impact','coverage']).optional()}).strict()
+      .refine(value=>Boolean(value.question) !== Boolean(value.preset)).parse(body);
+    const model = feed?.model ?? (env.WEB_AI_ENABLED === 'YES' ? new OpenAIResponses(env) : undefined);
+    if (!model) return [503,{error:'AI_NOT_CONFIGURED'}] as const;
+    try {
+      return [200,await askCard(db,model,userId,{cardId:cardPost[1]!,requestId:input.requestId,...(input.question?{question:input.question}:{}),
+        ...(input.preset?{preset:input.preset}:{}),monthlyBudgetNanodollars:BigInt(/^[1-9]\d{0,12}$/.test(env.WEB_AI_MONTHLY_BUDGET_NANODOLLARS ?? '') ? env.WEB_AI_MONTHLY_BUDGET_NANODOLLARS! : '200000000'),now:new Date()})] as const;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'DAILY_LIMIT_ASK') return [429,{error:'DAILY_LIMIT_ASK'}] as const;
+      if (error instanceof Error && /BUDGET|UNSUPPORTED|MODEL_|OPENAI_|PROVIDER_/.test(error.message)) return [503,{error:'AI_TEMPORARILY_UNAVAILABLE'}] as const;
+      throw error;
+    }
+  }
   if (path === '/news/search') {
     const input = z.object({query:newsQuery.min(1),requestId:uuidSchema}).strict().parse(body);
     const now = new Date();
+    const reader = await readerContext(db,userId,now);
+    const {plan,day} = reader;
+    const key = await searchKey(input.query,reader.lang,reader.home);
+    // ① 共享缓存、② 新闻池：都不花钱、不扣额度。
+    const cached = await readSearchCache(db,userId,key,now);
+    const pool = feed ? await searchPool(db,userId,input.query,reader,now) : [];
+    if (cached) return [200,{...cached,source:'cache',cards:pool,related:await relatedNews(db,userId,input.query)}] as const;
+    if (pool.length >= POOL_ENOUGH) return [200,{source:'pool',digestId:null,warning:null,cards:pool,related:await relatedNews(db,userId,input.query)}] as const;
+    // ③ 实时搜索：扣额度。同一个 requestId 重发（网络重试）不重复扣。
     const operationId = await childOperationId(userId,'web-fresh:'+input.requestId);
+    if (freshNews && !(await consumeQuota(db,userId,'search',plan,day,1,input.requestId))) return [429,{error:'DAILY_LIMIT_SEARCH',plan,cards:pool}] as const;
     const publish = async (stage:NewsSearchStage|'cached') => {
       if (preview) preview({stage,related:await relatedNews(db,userId,input.query)});
     };
@@ -170,11 +229,15 @@ export async function webRoute(request:Request,path:string,db:Database,scope:Sco
       ? await freshNews({userId,operationId,text:input.query,question:false,now,windowHours:24,web:true,...(preview?{progress:publish}:{})})
         .then(digest=>({digestId:digest?.id ?? null,warning:null,...(digest?{briefing:{id:digest.id,sections:digest.sections}}:{})}))
         .catch(error=>{
-          if (!(error instanceof NewsNowError)) throw error;
+          if (!(error instanceof NewsNowError)) { void refundQuota(db,userId,'search',day).catch(()=>{}); throw error; }
+          // 服务端问题（Brave/OpenAI 故障或预算）退回这次额度；「没找到结果」不退。
+          if (error.stage === 'generation' || /^BRAVE_(HTTP|COLLECTION|RESPONSE|BUDGET)/.test(error.code)) void refundQuota(db,userId,'search',day).catch(()=>{});
           return {digestId:null,warning:error.code};
         })
       : {digestId:null,warning:'FRESH_SEARCH_NOT_CONFIGURED'};
-    return [200,{...result,related:await relatedNews(db,userId,input.query)}] as const;
+    if ('briefing' in result && result.briefing) await writeSearchCache(db,userId,key,reader.lang,reader.home,{digestId:null,warning:null,briefing:result.briefing},now)
+      .catch(()=>{ console.error('SEARCH_CACHE_WRITE_FAILED'); });
+    return [200,{...result,source:'live',cards:pool,related:await relatedNews(db,userId,input.query)}] as const;
   }
   if (path === '/preferences/propose') {
     const input = z.object({preferences:preferencesSchema,version:z.number().int().positive()}).parse(body);
@@ -202,9 +265,14 @@ export async function webRoute(request:Request,path:string,db:Database,scope:Sco
   if (path === '/ask') {
     const input = story.extend({question:z.string().trim().min(1).max(500)}).parse(body);
     if (env.WEB_AI_ENABLED !== 'YES') return [503,{error:'AI_NOT_CONFIGURED'}] as const;
+    const askNow = new Date();
+    const askPlan = await userPlan(db,userId,askNow);
+    const askDay = localDay(askNow,(await readPreferences(db,userId)).document.timezone);
+    if (!(await consumeQuota(db,userId,'ask',askPlan,askDay))) return [429,{error:'DAILY_LIMIT_ASK',plan:askPlan}] as const;
     const limits = modelLimitsSchema.parse({maxInputTokens:12000,maxOutputTokens:2000,
       monthlyBudgetNanodollars:BigInt(env.WEB_AI_MONTHLY_BUDGET_NANODOLLARS ?? '0'),budgetScope:'conversation'});
-    const reply = await explain(db,new OpenAIResponses(env),limits,userId,input.digestId,input.position,input.question,new Date());
+    const reply = await explain(db,new OpenAIResponses(env),limits,userId,input.digestId,input.position,input.question,new Date())
+      .catch(async error => { await refundQuota(db,userId,'ask',askDay).catch(()=>{}); throw error; });
     if (reply.kind === 'text') await asUser(db,userId,async tx => {
       const conversationId = await createConversationInTransaction(tx,userId);
       const createdAt = new Date();
@@ -279,7 +347,7 @@ function streamSearch(headers:Headers,run:(preview:SearchPreview)=>Promise<reado
  * 3. 打开 news_runtime 数据库连接，交给 webRoute 处理具体路径。
  */
 export async function webRequest(request:Request,env:ProductionEnv,appOrigin:string,readIdentity:()=>Promise<WebIdentity|null>,
-  localDb?:Database,freshNews?:NewsNowHandler):Promise<Response> {
+  localDb?:Database,freshNews?:NewsNowHandler,feed?:FeedServices):Promise<Response> {
   const headers = new Headers({'Cache-Control':'no-store'});
   const json = (status:number,value:unknown) => Response.json(value,{status,headers});
   const origin = request.headers.get('origin');
@@ -295,11 +363,11 @@ export async function webRequest(request:Request,env:ProductionEnv,appOrigin:str
       const userId = await provisionWebUser(db,env.NEON_AUTH_BASE_URL!.trim().replace(/\/+$/,''),identity.uid);
       const path = new URL(request.url).pathname.slice('/api/web'.length);
       if (path==='/news/search' && request.method==='POST' && request.headers.get('accept')===searchStreamType) {
-        const response = streamSearch(headers,preview=>webRoute(request,path,db,{userId,admin},env,freshNews,preview),close);
+        const response = streamSearch(headers,preview=>webRoute(request,path,db,{userId,admin},env,freshNews,preview,feed),close);
         streamOwnsConnection = true;
         return response;
       }
-      const [status,result] = await webRoute(request,path,db,{userId,admin},env,freshNews);
+      const [status,result] = await webRoute(request,path,db,{userId,admin},env,freshNews,undefined,feed);
       return json(status,result);
     } finally { if (!streamOwnsConnection) await close(); }
   } catch (error) {

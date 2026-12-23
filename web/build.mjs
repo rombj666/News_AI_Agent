@@ -4,7 +4,7 @@ import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 
 const here = new URL('./', import.meta.url);
 const dist = new URL('./dist/', import.meta.url);
-const files = ['index.html','app.css','app.js','firebase-config.js','manifest.webmanifest','firebase-messaging-sw.js','icon.svg'];
+const files = ['index.html','app.css','app.js','i18n.js','firebase-config.js','manifest.webmanifest','firebase-messaging-sw.js','icon.svg'];
 
 // 1. 部署到 Vercel 时，确认 vercel.json 里的后端网址已经改成你的 Railway 网址。
 const vercel = JSON.parse(await readFile(new URL('vercel.json', here), 'utf8'));

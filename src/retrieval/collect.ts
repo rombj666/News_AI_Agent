@@ -18,6 +18,7 @@ const requestSchema = z.object({
   since: z.date(), limit: z.number().int().min(1).max(100).default(50),
   source: rssSourceSchema.optional(), blockedDomains: z.array(z.string().max(253)).max(100).default([]),
   searchIndex:z.enum(['headline','archive-news']).optional(),
+  country:z.enum(['MY','ALL']).optional(),
 }).strict();
 export type CollectionRequest = z.input<typeof requestSchema>;
 export type CollectionLimits = {
@@ -134,6 +135,7 @@ export async function collectNews(
   try {
     batch = await untilAborted(()=>retriever.collect({ query: request.query, since: request.since, limit: request.limit, signal,
       ...(request.searchIndex ? {searchIndex:request.searchIndex} : {}),
+      ...(request.country ? {country:request.country} : {}),
       ...(prepared.cache?.etag ? { etag: prepared.cache.etag } : {}),
       ...(prepared.cache?.last_modified ? { lastModified: prepared.cache.last_modified } : {}),
     }),signal);

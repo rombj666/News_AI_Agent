@@ -29,7 +29,7 @@ export class BraveRetriever implements NewsRetriever {
     const url = new URL(headline ? 'https://api.search.brave.com/res/v1/web/search' : 'https://api.search.brave.com/res/v1/news/search');
     url.searchParams.set('q', request.query);
     url.searchParams.set('count', String(request.limit));
-    if (!headline) url.searchParams.set('country', 'ALL');
+    if (!headline || request.country) url.searchParams.set('country', request.country ?? 'ALL');
     url.searchParams.set('search_lang', 'en');
     url.searchParams.set('spellcheck', 'false');
     if (headline) {

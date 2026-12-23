@@ -3,7 +3,7 @@
 // 步骤：
 //   1. 用拥有者连接（MIGRATION_DATABASE_URL）执行 migrations/ 里尚未执行的迁移
 //   2. 执行 scripts/production-grants.sql，建立 news_runtime / news_collector / news_quality 三个角色并授权
-//   3. 给三个角色开启登录并设置密码（没填 DB_*_PASSWORD 就自动生成）
+//   3. 给三个角色开启登录：第一次自动生成密码；之后沿用旧密码（除非你在 DB_*_PASSWORD 填了新的）
 //   4. 若填了 *_ACCOUNT_MONTHLY_BUDGET_NANODOLLARS，就写入 OpenAI / Brave 的全站月度用量上限（即时搜索必需）
 //   5. 若填了三个应用连接串，就逐个检查角色权限是否正确
 // 最后会打印三条完整的连接串，直接复制到 Railway 即可。请勿截图或分享这段输出。
@@ -55,6 +55,8 @@ try {
 
   for (const entry of roles) {
     const {role, password} = entry;
+    const canLogin = (await owner.db.query<{ok:boolean}>('SELECT rolcanlogin AS ok FROM pg_roles WHERE rolname=$1',[role])).rows[0]?.ok === true;
+    if (canLogin && !env[password]) { console.log(`- ${role} 已可登录，沿用现有密码（要换密码就填 ${password}）`); continue; }
     const value = env[password] ?? randomBytes(24).toString('base64url');
     entry.value = value;
     await owner.db.transaction(async tx => {
@@ -78,17 +80,20 @@ try {
     console.log(`✓ 已设置 ${provider} 全站月度上限`);
   }
 
-  console.log('\n===== 复制下面三行到 Railway → Variables（Raw Editor 可一次贴上）=====');
-  for (const {role, url, value} of roles) {
-    console.log(`${url}=postgresql://${role}:${value}@${host.host}${host.pathname}?sslmode=require`);
-  }
-  console.log('=====（每次运行都会换新密码；如果重新运行，Railway 里的三行也要一起更新）');
+  const changed = roles.filter((r) => r.value);
+  if (changed.length) {
+    console.log('\n===== 新的连接串：复制到 Railway → Variables（Raw Editor 可一次贴上）=====');
+    for (const {role, url, value} of changed) console.log(`${url}=postgresql://${role}:${value}@${host.host}${host.pathname}?sslmode=require`);
+    console.log('===== 只显示这一次，请勿截图或分享');
+  } else console.log('\n密码都没变，Railway 里的连接串不用改。');
 } finally { await owner.close(); }
 
 // 最后用三条新连接串各自登录，确认权限正确（没有超级用户权限、只能看自己的数据）。
 console.log('');
 for (const {role, url, value} of roles) {
-  const connection = neonDatabase(`postgresql://${role}:${value}@${host.host}${host.pathname}?sslmode=require`, role);
+  const connectionUrl = value ? `postgresql://${role}:${value}@${host.host}${host.pathname}?sslmode=require` : env[url];
+  if (!connectionUrl) { console.log(`- 本机 .env 没有 ${url}，跳过这项检查`); continue; }
+  const connection = neonDatabase(connectionUrl, role);
   try { await databaseReadiness(connection.db, role); console.log(`✓ ${url} 检查通过`); }
   catch (error) {
     const code = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'CONNECTION_FAILED';

@@ -16,9 +16,13 @@ import { configuredNewsNow } from './http/news-setup.js';
 import { checkServerEnv } from './config/server-env.js';
 import { OpenAIResponses } from './ai/openai.js';
 import { neonDatabase } from './db/neon.js';
-import { parseRssSources } from './retrieval/sources.js';
+import { parseRssSources, type RssSource } from './retrieval/sources.js';
+import { generateCard } from './feed/cards.js';
+import { runFeedCycle } from './feed/job.js';
+import type { FeedServices } from './http/web-api.js';
 
 const local = process.argv.includes('--local');
+let stopping = false;
 // 留空的变量（例如照抄 .env.example 的 `MAX_INPUT_TOKENS=`）一律视为「未填写」。
 const filled = Object.fromEntries(Object.entries(process.env).filter(([,value]) => value !== undefined && value.trim() !== ''));
 const rawPort = filled.PORT ?? (local ? '3001' : '3000');
@@ -47,14 +51,20 @@ const localStore = local && env.WEB_LOCAL_DATABASE !== 'NO' ? await (async () =>
   return localDatabase('.local/news-web');
 })() : undefined;
 
-// ---- 3. 即时新闻搜索（可选：WEB_LIVE_NEWS_ENABLED=YES）----
-const freshNews = features.liveNews ? await (async () => {
+// RSS 来源：RSS_SOURCES_JSON 优先，否则读 config/rss-sources.json。
+async function enabledSources(max:number):Promise<RssSource[]> {
   const sourceJson = env.RSS_SOURCES_JSON ?? await readFile(new URL('../config/rss-sources.json',import.meta.url),'utf8');
-  const sources = parseRssSources(JSON.parse(sourceJson)).filter(source=>source.enabled).slice(0,8);
+  const sources = parseRssSources(JSON.parse(sourceJson)).filter(source=>source.enabled).slice(0,max);
   if (!sources.length) {
     console.error('启动失败：没有启用的 RSS 来源（config/rss-sources.json 或 RSS_SOURCES_JSON）。');
     process.exit(1);
   }
+  return sources;
+}
+
+// ---- 3. 即时新闻搜索（可选：WEB_LIVE_NEWS_ENABLED=YES）----
+const freshNews = features.liveNews ? await (async () => {
+  const sources = await enabledSources(8);
   const model = new OpenAIResponses(env);
   if (localStore) return configuredNewsNow(env,localStore,model,sources,undefined,env.WEB_BRAVE_UNLIMITED === 'YES');
   const runtime = neonDatabase(env.DATABASE_URL!,'news_runtime');
@@ -69,7 +79,24 @@ const freshNews = features.liveNews ? await (async () => {
   return configuredNewsNow(env,{runtime:runtime.db,collector:collector.db,quality:quality.db},model,sources);
 })() : undefined;
 
-// ---- 4. 本地开发时顺便托管前端文件 ----
+// ---- 4. 推荐流（FEED_ENABLED=YES）：后台每 30 分钟更新新闻池，前台按需生成卡片 ----
+const feedDbs = features.feed ? (localStore
+  ? {collector:localStore.collector,quality:localStore.quality}
+  : {collector:neonDatabase(env.COLLECTOR_DATABASE_URL!,'news_collector').db,quality:neonDatabase(env.QUALITY_DATABASE_URL!,'news_quality').db}) : undefined;
+const feedModel = feedDbs ? new OpenAIResponses(env) : null;
+const feed:FeedServices|undefined = feedDbs && feedModel
+  ? {generate:cardId=>generateCard(feedDbs.collector,feedModel,cardId,new Date()),model:feedModel} : undefined;
+const feedSources = feedDbs ? await enabledSources(30) : [];
+let feedRun:Promise<unknown>|undefined;
+let feedTimer:NodeJS.Timeout|undefined;
+function startFeedCycle() {
+  if (!feedDbs || feedRun || stopping) return;
+  feedRun = runFeedCycle({...feedDbs,model:feedModel,sources:feedSources,log:line=>console.log(line)},new Date())
+    .catch(() => { console.error('FEED_CYCLE_FAILED'); })
+    .finally(() => { feedRun = undefined; });
+}
+
+// ---- 5. 本地开发时顺便托管前端文件 ----
 const staticFiles = new Map([
   ['/','index.html'], ['/index.html','index.html'], ['/app.js','app.js'], ['/app.css','app.css'],
   ['/firebase-config.js','firebase-config.js'], ['/firebase-messaging-sw.js','firebase-messaging-sw.js'],
@@ -95,11 +122,11 @@ async function serveLocalFrontend(request:Request):Promise<Response | null> {
 function route(request:Request):Promise<Response | null> | Response {
   const path = new URL(request.url).pathname;
   if (request.method === 'GET' && path === '/health') return Response.json({status:'ok',service:'news-ai-agent'});
-  if (path.startsWith('/api/')) return handleApi(request,env,auth,localStore?.runtime,freshNews);
+  if (path.startsWith('/api/')) return handleApi(request,env,auth,localStore?.runtime,freshNews,feed);
   return serveLocalFrontend(request);
 }
 
-// ---- 5. HTTP 服务器（Node 请求 ⇄ Web 标准 Request/Response）----
+// ---- 6. HTTP 服务器（Node 请求 ⇄ Web 标准 Request/Response）----
 function toWebRequest(incoming:IncomingMessage):Request {
   const path = incoming.url ?? '/';
   if (!path.startsWith('/') || path.startsWith('//')) throw Error('INVALID_REQUEST_TARGET');
@@ -147,16 +174,22 @@ const server = createServer((incoming,outgoing) => { void serve(incoming,outgoin
 server.on('error',() => { console.error('NODE_HTTP_LISTEN_FAILED'); process.exitCode = 1; });
 server.listen(port,local ? 'localhost' : '0.0.0.0',() => {
   console.log(`News AI Agent ${local ? `本地开发：http://localhost:${port}` : `API 已启动，端口 ${port}`}`);
-  console.log(`功能：即时搜索=${features.liveNews ? '开' : '关'}，AI 问答=${features.ai ? '开' : '关'}，手机推送=${features.push ? '开' : '关'}`);
+  console.log(`功能：推荐流=${features.feed ? '开' : '关'}，即时搜索=${features.liveNews ? '开' : '关'}，AI 问答=${features.ai ? '开' : '关'}，手机推送=${features.push ? '开' : '关'}`);
+  if (feedDbs) {
+    const minutes = Math.min(180,Math.max(10,Number(env.FEED_INTERVAL_MINUTES ?? 30) || 30));
+    setTimeout(startFeedCycle,15_000).unref();
+    feedTimer = setInterval(startFeedCycle,minutes*60_000);
+  }
 });
 
-let stopping = false;
 async function shutdown() {
   if (stopping) return;
   stopping = true;
   const deadline = setTimeout(() => process.exit(0),9_000);
   deadline.unref();
+  clearInterval(feedTimer);
   await new Promise<void>(resolve => server.close(() => resolve()));
+  await feedRun;
   await localStore?.close();
   clearTimeout(deadline);
 }

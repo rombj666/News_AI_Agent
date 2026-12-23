@@ -2,7 +2,7 @@
 // 使用 @neon/auth/server：密码和会话都由 Neon Auth 管理，浏览器只拿到 HTTP-only Cookie。
 import { createAuthServer, resolveNeonAuthLogging, serializeSetCookie } from '@neon/auth/server';
 import { z } from 'zod';
-import { readJSON, webRequest } from './web-api.js';
+import { readJSON, webRequest, type FeedServices } from './web-api.js';
 import type { Database } from '../db/database.js';
 import type { NewsNowHandler } from '../services/news-now.js';
 
@@ -35,7 +35,7 @@ export function authSettings(env:Env):AuthSettings | null {
 }
 
 /** 处理 /api/auth/* 与 /api/web/*；其他路径返回 null，交给调用者处理。 */
-export async function handleApi(request:Request,env:Env,config:AuthSettings|null,localDb?:Database,freshNews?:NewsNowHandler):Promise<Response | null> {
+export async function handleApi(request:Request,env:Env,config:AuthSettings|null,localDb?:Database,freshNews?:NewsNowHandler,feed?:FeedServices):Promise<Response | null> {
   const path = new URL(request.url).pathname;
   const authRoute = path.startsWith('/api/auth/');
   const appRoute = path.startsWith('/api/web/');
@@ -69,7 +69,7 @@ export async function handleApi(request:Request,env:Env,config:AuthSettings|null
   }
 
   if (appRoute) {
-    const response = await webRequest(request,env,config.origin,currentUser,localDb,freshNews);
+    const response = await webRequest(request,env,config.origin,currentUser,localDb,freshNews,feed);
     for (const cookie of headers.getSetCookie()) response.headers.append('Set-Cookie',cookie);
     return response;
   }

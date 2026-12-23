@@ -19,6 +19,10 @@ export const preferencesSchema = z.object({
   regions: priorities,
   sources: priorities,
   exclusions: z.array(z.string().trim().min(1).max(150)).max(100),
+  // 推荐流的新闻池：MY = 马来西亚，WORLD = 全世界。旧资料没有这个字段时默认马来西亚。
+  feedCountry: z.enum(['MY', 'WORLD']).default('MY'),
+  // 是否已完成首次设置（语言、主题、国家）。
+  onboarded: z.boolean().default(false),
 }).strict();
 
 export type Preferences = z.infer<typeof preferencesSchema>;
@@ -28,7 +32,7 @@ export function initialPreferences(): Preferences {
   return preferencesSchema.parse({
     language: 'en', digestLength: 'normal', writingStyle: 'simple',
     timezone: 'Asia/Kuala_Lumpur', deliveryTime: '07:00', deliveryEnabled: false,
-    topics: {}, regions: {}, sources: {}, exclusions: [],
+    topics: {}, regions: {}, sources: {}, exclusions: [], feedCountry: 'MY', onboarded: false,
   });
 }
 

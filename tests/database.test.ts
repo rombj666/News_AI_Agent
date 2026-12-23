@@ -159,7 +159,7 @@ test('0012/0013 upgrade populated legacy data without losing holds, rewriting pu
     await migrate(owner,migrations.filter(m=>m.name.startsWith('0013_')));
     const article=(await owner.query<{published_at:Date;publication_provenance:unknown}>('SELECT published_at,publication_provenance FROM articles')).rows[0]!;
     assert.equal(article.published_at.toISOString(),now.toISOString());assert.equal(article.publication_provenance,null);
-    assert.deepEqual(await migrate(owner,migrations),['0014_web_app.sql','0015_web_search_briefings.sql']);
+    assert.deepEqual(await migrate(owner,migrations),['0014_web_app.sql','0015_web_search_briefings.sql','0016_news_feed.sql']);
     assert.deepEqual(await migrate(owner,migrations),[]);
   }finally{await engine.close();}
 });

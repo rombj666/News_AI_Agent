@@ -87,6 +87,7 @@ export function createNewsNow(deps:NewsNowDeps):NewsNowHandler {
         try {
           run=await collectNews(deps.collector,deps.brave,{runId:await childId(operationId,'brave'),userId,
             query:searchIndex==='headline' ? title.join(' ') : plan.query,category:'interactive-news',
+            ...(request.web ? {country:profile.document.feedCountry==='MY' ? 'MY' as const : 'ALL' as const} : {}),
             since:searchIndex ? new Date(0) : new Date(+now-plan.windowHours*3600000),limit:10,...(searchIndex?{searchIndex}:{})},
           {limits:braveLimits,signal,...(deps.clock?{clock:deps.clock}:{}),...(deps.publicationVerification?{publicationVerification:deps.publicationVerification}:{})});
         } catch(error) {

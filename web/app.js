@@ -1,775 +1,1006 @@
-// 前端：所有请求都发往同一网址下的 /api（Vercel 会转发到 Railway 后端），登录 Cookie 因此是第一方 Cookie。
+// 前端：所有请求都发往同一网址下的 /api（Vercel 转发到 Railway 后端），登录 Cookie 因此是第一方 Cookie。
+// 页面：落地页 → 注册/登录 → 首次设置（语言、主题+国家、通知）→ 推荐流（上滑卡片）→ 卡片详情 + 问 AI、搜索、收藏、我的。
 import './firebase-config.js';
+import {LANGS, TOPICS, STRINGS, uiLanguage} from './i18n.js';
 
-const settings = globalThis.NEWS_APP;
-const screen = document.querySelector('#screen');
-const status = document.querySelector('#status');
-const landing = screen.innerHTML;
-const sdk = 'https://www.gstatic.com/firebasejs/11.6.1/';
-let app;
-let neonAuth = false;
-let authStatus = 'checking';
-let user;
-let session;
-let idleTimer;
-let toastFrame;
-const storyActions = new Map();
-let view = 'home';
-let sequence = 0;
-let accountError;
-let initialView = readLocation();
-let returnTo;
-const errors = {
-  SIGN_IN_REQUIRED:'请先登录。',
-  ACCOUNT_UNAVAILABLE:'此账号暂不可用。',
-  WEB_NOT_CONFIGURED:'新闻服务尚未连接，请联系管理员。',
-  SERVICE_UNAVAILABLE:'暂时无法连接新闻服务，请稍后重试。',
-  NOT_FOUND:'这条内容不存在，或已无法访问。',
-  SIGN_UP_FAILED:'未能创建账号。请检查邮箱和密码，或尝试登录。',
-  SIGN_IN_FAILED:'登录失败。请检查邮箱和密码。',
-  AUTH_RATE_LIMITED:'登入尝试过多，请稍后再试。',
-  NEON_AUTH_UNAVAILABLE:'Neon 登录服务暂时不可用，请重试。',
-  NEON_AUTH_NOT_CONFIGURED:'登录服务尚未启用。',
-  ORIGIN_NOT_ALLOWED:'请从应用的登录网址打开此页，再试一次。',
-  INVALID_INPUT:'请检查输入内容。',
-  STALE:'偏好已在其他设备更新，请重新打开并预览。',
-  NO_CHANGE:'没有需要保存的更改。',
-  EXPIRED:'预览已过期，请重新确认。',
-  AI_NOT_CONFIGURED:'AI 解读尚未启用。',
-  FRESH_SEARCH_NOT_CONFIGURED:'即时新闻搜索尚未启用。',
-  BRAVE_BUDGET_EXCEEDED:'本应用的 Brave 月度预算已用完。仍可查看已收录或由 RSS 找到的报道。',
-  BRAVE_HTTP_429:'Brave API 达到套餐配额或请求频率上限。仍可查看已收录的报道。',
-  BRAVE_HTTP_401:'Brave 无法验证凭据。仍可查看已收录的报道。',
-  BRAVE_HTTP_403:'Brave 拒绝了请求。仍可查看已收录的报道。',
-  OPENAI_HTTP_401:'已完成新闻检索。OpenAI 未接受当前 API Key，暂时无法生成 AI 简报。',
-  OPENAI_HTTP_403:'已完成新闻检索。OpenAI 拒绝了简报请求，暂时无法生成 AI 简报。',
-  RANKING_BUDGET_EXCEEDED:'AI 排序预算已用完。仍可查看相关报道。',
-  DIGEST_BUDGET_EXCEEDED:'AI 简报预算已用完。仍可查看相关报道。',
-  NEWS_ALREADY_ATTEMPTED:'相同搜索已在处理，或刚刚尝试过。请稍后查看简报历史。',
-  DEVICE_LIMIT:'设备数量已达上限，或此浏览器已绑定其他账号。',
-  DEVICE_NOT_REGISTERED_OR_RATE_LIMITED:'设备未登记，或刚发送过测试，请稍后再试。',
-  PUSH_NOT_CONFIGURED:'通知服务尚未启用。',
-  PUSH_SEND_FAILED:'发送测试通知失败，请检查权限后重新启用。',
+const root = document.querySelector('#app');
+const toastRegion = document.querySelector('#toast');
+const config = globalThis.NEWS_APP ?? {};
+const firebaseSdk = 'https://www.gstatic.com/firebasejs/11.6.1/';
+const FREE_AI_CARDS = 8;
+
+const state = {
+  lang: uiLanguage(localStorage.getItem('nai-lang') || navigator.language),
+  auth: 'checking',            // checking | ready | disabled | unavailable
+  user: null,
+  session: null,
+  prefs: null,
+  accountError: null,
+  feed: freshFeed(''),
+  cards: new Map(),            // 卡片详情缓存（返回推荐流或打开问 AI 不重复请求）
+  asks: new Map(),             // 每张卡片的问答记录
+  search: {q:'', running:false, result:null, related:[], stage:'', started:0, error:null},
+  onboarding: null,
+  saving: Promise.resolve(),
 };
+let firebaseApp;
+let pushSDK;
 
-function escape(value) {
-  return String(value ?? '').replace(/[&<>"']/g, character =>
-    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+function freshFeed(topic) {
+  return {topic, items: [], slides: 0, loading: false, done: false, endShown: false, upsellShown: false, error: null, index: 0, plan: 'free'};
 }
 
-function message(text, tone = 'success') {
-  clearTimeout(idleTimer);
-  cancelAnimationFrame(toastFrame);
-  status.replaceChildren();
-  toastFrame = requestAnimationFrame(() => {
-    const toast = document.createElement('span');
-    toast.className = 'toast toast-'+tone;
-    toast.innerHTML = icon(tone === 'error' ? 'info' : 'check')+'<span>'+escape(text)+'</span>';
-    status.replaceChildren(toast);
-    idleTimer = setTimeout(() => status.replaceChildren(),tone === 'error' ? 4500 : 2400);
+// ---------- 小工具 ----------
+function t(key, vars = {}) {
+  const text = STRINGS[state.lang][key] ?? STRINGS.en[key] ?? key;
+  return text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''));
+}
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function safeUrl(raw) {
+  try {
+    const url = new URL(raw);
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+function ago(date) {
+  const ms = Date.now() - Date.parse(date);
+  if (!Number.isFinite(ms)) return '';
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 2) return t('time.now');
+  if (m < 60) return t('time.m', {n: m});
+  if (m < 60 * 24) return t('time.h', {n: Math.round(m / 60)});
+  return t('time.d', {n: Math.round(m / 1440)});
+}
+const topicName = id => TOPICS.find(topic => topic.id === id)?.[state.lang] ?? id;
+const errorText = error => STRINGS[state.lang]['err.' + (error?.message ?? error)] ? t('err.' + (error?.message ?? error)) : t('err.generic');
+
+function toast(text, tone = 'ok') {
+  const node = document.createElement('div');
+  node.className = 'toast toast-' + tone;
+  node.textContent = text;
+  toastRegion.replaceChildren(node);
+  setTimeout(() => node.remove(), tone === 'error' ? 4500 : 2400);
+}
+
+const ICONS = {
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  save: '<path d="M6 3h12v18l-6-4-6 4z"/>',
+  heart: '<path d="M12 20s-7-4.5-7-10a4 4 0 017-2.6A4 4 0 0119 10c0 5.5-7 10-7 10z"/>',
+  ban: '<circle cx="12" cy="12" r="8"/><path d="M6.5 6.5l11 11"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  back: '<path d="M19 12H5m6-6-6 6 6 6"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  share: '<path d="M4 12v7a1 1 0 001 1h14a1 1 0 001-1v-7M16 6l-4-4-4 4M12 2v13"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  send: '<path d="M4 12l16-8-6 16-2-7-8-1z"/>',
+  ext: '<path d="M14 4h6v6m0-6-9 9m6 1v5a1 1 0 01-1 1H5a1 1 0 01-1-1V8a1 1 0 011-1h5"/>',
+  check: '<path d="M5 12l4 4L19 6"/>',
+  feed: '<rect x="5" y="3" width="14" height="18" rx="3"/><path d="M9 8h6M9 12h6"/>',
+  bookmark: '<path d="M6 3h12v18l-6-4-6 4z"/>',
+  user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20v-1a4 4 0 014-4h6a4 4 0 014 4v1"/>',
+};
+const icon = (name, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+
+// 每个主题一种底色，没有图片时当卡片头图。
+const TINTS = {
+  ai: ['#c9d8ff', '#2244d9'], technology: ['#d6e4ff', '#3f5bd8'], business: ['#ffe9a6', '#e0a100'], economy: ['#d9f4e7', '#1d6b45'],
+  politics: ['#ffd9d2', '#c2412d'], world: ['#dfe6f5', '#112352'], science: ['#e5dcff', '#6a45d9'], health: ['#d4f3f0', '#11857a'],
+  sports: ['#ffe2c4', '#e06a00'], climate: ['#dcefd2', '#3f8a28'], entertainment: ['#ffd8ec', '#c0307a'],
+};
+function tint(item) {
+  const [bg, shape] = TINTS[item.topics?.[0]] ?? ['#eaf0ff', '#2244d9'];
+  return `style="--tint:${bg};--shape:${shape}"`;
+}
+function hero(item, className = 'card-hero') {
+  const image = safeUrl(item.imageUrl);
+  return `<div class="${className}" ${tint(item)} aria-hidden="true"><span class="shape"></span><span class="dot"></span>${image ? `<img src="${esc(image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}</div>`;
+}
+document.addEventListener('error', event => { if (event.target.tagName === 'IMG') event.target.remove(); }, true);
+
+// ---------- 后端请求 ----------
+async function request(path, body, accept) {
+  return fetch('/api/web' + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: {...(body === undefined ? {} : {'Content-Type': 'application/json'}), ...(accept ? {Accept: accept} : {})},
+    ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+    credentials: 'same-origin', cache: 'no-store',
   });
 }
-
-function explainError(error) {
-  return errors[error.message] ?? '暂时无法完成操作，请重试。';
-}
-
-async function apiRequest(path, body, accept) {
-  if (!user) throw Error('SIGN_IN_REQUIRED');
-  return fetch('/api/web'+path,{
-    method:body === undefined ? 'GET' : 'POST',
-    headers:{...(body === undefined ? {} : {'Content-Type':'application/json'}),...(accept ? {Accept:accept} : {})},
-    ...(body === undefined ? {} : {body:JSON.stringify(body)}),
-    credentials:'same-origin',cache:'no-store',
-  });
-}
-
 async function api(path, body) {
-  const response = await apiRequest(path,body);
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error ?? 'SERVICE_UNAVAILABLE');
+  let response, result;
+  try {
+    response = await request(path, body);
+    result = await response.json();
+  } catch { throw Error('SERVICE_UNAVAILABLE'); }
+  if (!response.ok) throw Object.assign(Error(result.error ?? 'SERVICE_UNAVAILABLE'), {data: result});
+  return result;
+}
+async function authApi(path, body) {
+  let response, result;
+  try {
+    response = await fetch('/api/auth/' + path, {
+      credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(12000),
+      ...(body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
+    });
+    result = await response.json();
+  } catch { throw Error('NEON_AUTH_UNAVAILABLE'); }
+  if (!response.ok) throw Error(result.error ?? 'NEON_AUTH_UNAVAILABLE');
   return result;
 }
 
-async function liveSearch(query,onPreview) {
+/** 搜索：后端用 NDJSON 流先发「已找到的报道」，最后发结果。 */
+async function streamSearch(query, onPreview) {
   const type = 'application/x-ndjson';
-  const response = await apiRequest('/news/search',{query,requestId:crypto.randomUUID()},type);
+  const response = await request('/news/search', {query, requestId: crypto.randomUUID()}, type);
   if (!response.ok || !response.headers.get('content-type')?.startsWith(type) || !response.body) {
-    const result = await response.json();
-    if (!response.ok) throw Error(result.error ?? 'SERVICE_UNAVAILABLE');
+    const result = await response.json().catch(() => ({error: 'SERVICE_UNAVAILABLE'}));
+    if (!response.ok) throw Object.assign(Error(result.error ?? 'SERVICE_UNAVAILABLE'), {data: result});
     return result;
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
   try {
     for (;;) {
-      const {value,done} = await reader.read();
+      const {value, done} = await reader.read();
       if (done) break;
       buffer += value;
       let newline;
-      while ((newline=buffer.indexOf('\n'))>=0) {
-        const event = JSON.parse(buffer.slice(0,newline));
-        buffer = buffer.slice(newline+1);
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const event = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
         if (event.type === 'preview') onPreview(event);
         if (event.type === 'result') {
-          if (event.result.error) throw Error(event.result.error);
+          if (event.result.error) throw Object.assign(Error(event.result.error), {data: event.result});
           return event.result;
         }
       }
     }
     throw Error('SERVICE_UNAVAILABLE');
   } finally {
-    await reader.cancel().catch(()=>{});
-    reader.releaseLock();
+    await reader.cancel().catch(() => {});
   }
 }
 
-async function neonRequest(path,body) {
-  let response, result;
+async function loadAccount() {
+  const {user} = await authApi('session');
+  state.user = user;
+  state.session = null;
+  state.prefs = null;
+  state.accountError = null;
+  if (!user) return;
   try {
-    response = await fetch('/api/auth/'+path,{
-      credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12_000),
-      ...(body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),
-    });
-    result = await response.json();
-  } catch {
-    throw Error('NEON_AUTH_UNAVAILABLE');
-  }
-  if (!response.ok) throw Error(result.error ?? 'NEON_AUTH_UNAVAILABLE');
-  return result;
-}
-
-async function loadNeonSession(requireUser = false) {
-  const result = await neonRequest('session');
-  if (requireUser && !result.user) throw Error('NEON_AUTH_UNAVAILABLE');
-  user = result.user;
-  session = undefined;
-  accountError = undefined;
-  if (user) {
-    try {session = await api('/session');}
-    catch (error) {
-      accountError = error;
-    }
-  }
-  await openInitialView();
-}
-
-async function connectNeonAuth() {
-  authStatus = 'checking';
-  try {
-    const {enabled} = await neonRequest('config');
-    if (typeof enabled !== 'boolean') throw Error('NEON_AUTH_UNAVAILABLE');
-    neonAuth = enabled;
-    authStatus = enabled ? 'ready' : 'disabled';
-    if (neonAuth) {
-      await loadNeonSession();
-      return;
-    }
-  } catch {
-    authStatus = 'unavailable';
-  }
-  await openInitialView();
-}
-
-function readLocation() {
-  const params = new URLSearchParams(location.hash.slice(1));
-  const requested = params.get('view') || 'home';
-  const routes = ['home','discover','saved','history','reading','conversations','signin','signup','profile','preferences','delivery','usage','admin'];
-  const route = routes.includes(requested) || /^\/(?:brief\/[\da-f-]{36}|story\/[\da-f-]{36}\/\d{1,2})$/i.test(requested) ? requested : 'home';
-  return {route,search:route === 'discover' ? (params.get('q') || '').slice(0,300) : ''};
-}
-
-function openInitialView() {
-  const target = initialView ?? (session ? returnTo : undefined) ?? {route:'home',search:''};
-  initialView = undefined;
-  if (session) returnTo = undefined;
-  return go(user && !session ? 'signin' : target.route,target.search,{history:'replace',focus:false});
-}
-
-const button = (label, route) => '<button type="button" class="outline-button" data-route="'+escape(route)+'">'+escape(label)+'</button>';
-const heading = (label, content = '') => '<header class="page-top"><div><h1>'+escape(label)+'</h1>'+content+'</div></header>';
-const empty = (copy) => '<div class="empty"><p>'+escape(copy)+'</p></div>';
-const row = (title, subtitle, action = '') => '<div class="data-row"><div><strong>'+escape(title)+'</strong><small>'+escape(subtitle)+'</small></div>'+action+'</div>';
-const dateLabel = date => new Date(date).toLocaleString('zh-CN',{dateStyle:'medium',timeStyle:'short'});
-const storyKey = row => '/story/'+row.digest_id+'/'+row.position;
-const digestLink = id => '/brief/'+id;
-const iconPaths = {
-  brief:'<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
-  compass:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',
-  save:'<path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4Z"/>',
-  history:'<path d="M3 12a9 9 0 1 1 2.1 5.8M3 5v7h7m2-5v5l3 2"/>',
-  user:'<circle cx="12" cy="8" r="3.5"/><path d="M5 20v-1a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v1"/>',
-  search:'<circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/>',
-  back:'<path d="M19 12H5m6-6-6 6 6 6"/>',
-  next:'<path d="m9 6 6 6-6 6"/>',
-  down:'<path d="m6 9 6 6 6-6"/>',
-  check:'<path d="m5 12 4 4L19 6"/>',
-  info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
-  spark:'<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"/>',
-  more:'<path d="M7 10h3l3-6c1-.8 2 .2 2 1.4V10h3a2 2 0 0 1 2 2l-1 6a2 2 0 0 1-2 2h-7l-3-2m0-8H4v8h3v-8Z"/>',
-  less:'<path d="M7 14h3l3 6c1 .8 2-.2 2-1.4V14h3a2 2 0 0 0 2-2l-1-6a2 2 0 0 0-2-2h-7L7 6m0 8H4V6h3v8Z"/>',
-  external:'<path d="M14 4h6v6m0-6-9 9m6 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5"/>',
-  photo:'<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-4 3 3 4-5 4 4"/>',
-  chat:'<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5 9 9 0 0 1-3-.5L5 20l1.5-4A7.5 7.5 0 1 1 20 11.5Z"/>',
-};
-function icon(name) {
-  return '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+iconPaths[name]+'</svg>';
-}
-
-function urlOf(raw, allowHttp = false) {
-  try {
-    const url = new URL(raw);
-    if (url.username || url.password || !(url.protocol === 'https:' || allowHttp && url.protocol === 'http:')) return null;
-    return url.href;
-  } catch { return null; }
-}
-
-function media(item) {
-  const sources = (item.sources ?? []).map(source=>({url:urlOf(source.imageUrl),name:source.name}));
-  if (item.image_url) sources.push({url:urlOf(item.image_url),name:item.source});
-  return sources.filter((source,index,all)=>source.url && all.findIndex(other=>other.url===source.url)===index);
-}
-
-function newsImage(image, className = '') {
-  return '<span class="news-image '+className+'">'+icon('brief')+(image
-    ? '<img src="'+escape(image.url)+'" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async">' : '')+'</span>';
-}
-
-const dateMeta = date => Number.isFinite(Date.parse(date)) ? dateLabel(date) : '';
-const sectionLabel = section => ({'Search Results':'搜索结果','Top Stories':'精选','AI & Technology':'AI 与科技',World:'国际',Business:'财经',
-  Science:'科学',Environment:'环境',Sports:'体育',Health:'健康',Politics:'政治'})[section] ?? section;
-const digestTitle = title => ({'Search briefing':'搜索简报','News now':'即时简报','Morning Briefing':'今日简报'})[title] ?? title;
-const storyRef = (id, position) => ' data-story="'+escape(id)+'" data-position="'+escape(position)+'"';
-const saveButton = (saved, compact) => '<button class="outline-button '+(compact?'bookmark-chip':'')+'" type="button" data-action="save" aria-pressed="'+Boolean(saved)+'">'+icon('save')+'<span>'+ (saved?'已收藏':'收藏')+'</span></button>';
-const routeButton = (label, route, symbol, className = 'outline-button') => '<button class="'+className+'" type="button" data-route="'+escape(route)+'">'+icon(symbol)+'<span>'+escape(label)+'</span></button>';
-const externalLink = (href, content, className) => '<a class="'+className+'" href="'+escape(href)+'" target="_blank" rel="noopener noreferrer">'+content+'</a>';
-
-for (const control of document.querySelectorAll('nav [data-route], .profile[data-route]')) {
-  const symbol = {home:'brief',discover:'compass',saved:'save',history:'history',profile:'user'}[control.dataset.route];
-  const label = control.textContent;
-  control.innerHTML = icon(symbol)+'<span>'+escape(label)+'</span>';
-}
-
-document.addEventListener('error',event=>{
-  if (event.target.matches?.('.news-image img')) event.target.hidden = true;
-},true);
-const hero = (title, copy, action) => '<section class="hero"><div class="hero-copy"><div class="kicker">个人新闻简报</div><h1>'+escape(title)+'</h1><p>'+escape(copy)+'</p>'+action+
-  '</div><div class="graphic" aria-hidden="true"><span class="lines"></span><span class="tile"></span><span class="spark"></span><span class="dot"></span></div></section>';
-
-function setNavigation() {
-  document.querySelectorAll('[data-session]').forEach(element => {element.hidden = !session;});
-  document.querySelectorAll('[data-guest]').forEach(element => {
-    element.hidden = Boolean(session) || ['signin','signup'].includes(view);
-    element.textContent = neonAuth && user ? '我的账号' : '登录';
-  });
-  const category = view.startsWith('/brief/') || view.startsWith('/story/') ? 'home' :
-    ['reading','conversations'].includes(view) ? 'history' :
-    ['preferences','delivery','usage','admin'].includes(view) ? 'profile' : view;
-  document.querySelectorAll('nav [data-route], .profile[data-route]').forEach(element => {
-    if (element.dataset.route === category) element.setAttribute('aria-current','page');
-    else element.removeAttribute('aria-current');
-  });
-}
-
-function storyList(rows, showSave = true, showSummary = false) {
-  if (!rows.length) return empty('这里还没有新闻。');
-  return '<div class="story-list news-cards">'+rows.map(item=>{
-    const lead = item.sources?.[0];
-    const meta = [lead?.name,dateMeta(lead?.publishedAt)].filter(Boolean).join(' · ');
-    return '<article class="news-card"'+storyRef(item.digest_id,item.position)+'>'+
-      '<button type="button" class="card-open" data-route="'+escape(storyKey(item))+'">'+newsImage(media(item)[0])+
-      '<span class="story-copy">'+(item.section?'<span class="section-chip">'+escape(sectionLabel(item.section))+'</span>':'')+
-      '<strong>'+escape(item.headline)+'</strong>'+(meta?'<small>'+escape(meta)+'</small>':'')+
-      (showSummary&&item.summary?'<span class="search-card-summary">'+(item.summaryFromSource?'来源摘要 · ':'')+escape(item.summary)+'</span>':'')+'</span></button>'+
-      '<div class="card-action">'+(showSave ? saveButton(item.saved,true) :
-        '<button type="button" class="icon-button" aria-label="阅读 '+escape(item.headline)+'" data-route="'+escape(storyKey(item))+'">'+icon('next')+'</button>')+'</div></article>';
-  }).join('')+'</div>';
-}
-
-function relatedList(rows,query) {
-  const links = rows.map(item => {
-    const url = urlOf(item.url,true);
-    if (!url) return '';
-    const date = dateMeta(item.published_at) || '发布日期待核实';
-    return '<li>'+externalLink(url,newsImage(media(item)[0])+'<span class="story-copy"><strong>'+escape(item.title)+'</strong>'+
-      '<small>'+escape(item.source)+' · '+escape(date)+'</small></span>'+icon('external'),'card-open')+'</li>';
-  }).filter(Boolean);
-  const external = new URL('https://search.brave.com/news');
-  external.searchParams.set('q',query);
-  return (links.length ? '<div class="stack"><h3>相关报道</h3><ul class="news-cards external-cards">'+links.join('')+'</ul></div>' :
-    '<p class="muted">目前收录的来源没有找到相关报道。</p>')+
-    '<a href="'+escape(external.href)+'" target="_blank" rel="noopener noreferrer">在 Brave 新闻中继续搜索</a>';
-}
-
-function items(digest, savedPositions = []) {
-  return digest.sections.flatMap(section => section.items.map(item => ({...item,section:section.name})))
-    .map((item,index) => ({...item,digest_id:digest.id,position:index+1,saved:savedPositions.includes(index+1)}));
-}
-
-function authForm(type) {
-  const signup = type === 'signup';
-  const title = signup ? '创建账号' : '登录';
-  const card = (name, body) => '<section class="auth-card" aria-labelledby="auth-title"><h1 id="auth-title">'+name+'</h1>'+body+'</section>';
-  if (!neonAuth) {
-    if (authStatus === 'checking') return card(title,'<p class="muted" role="status">正在连接登录服务…</p>');
-    const copy = authStatus === 'disabled' ? errors.NEON_AUTH_NOT_CONFIGURED : '暂时连不上登录服务。';
-    return card(title,'<p class="auth-notice" role="status">'+copy+'</p>'+
-      '<button type="button" class="outline-button" data-action="connect-auth">重试</button>');
-  }
-  if (neonAuth && user) return card('打开新闻首页',
-    '<p class="auth-notice" role="status">'+escape(explainError(accountError ?? Error('SERVICE_UNAVAILABLE')))+'</p>'+
-    '<div class="actions"><button type="button" class="outline-button" data-action="refresh-session">重试</button>'+
-    '<button type="button" class="link-button" data-action="logout">退出登录</button></div>');
-  return card(title,
-    '<form class="stack" data-form="'+type+'">'+(signup ? '<label class="field"><span>姓名</span><input name="name" autocomplete="name" maxlength="120" required></label>' : '')+
-    '<label class="field"><span>邮箱</span><input type="email" name="email" autocomplete="email" maxlength="254" required></label>'+
-    '<label class="field"><span>密码</span><input type="password" name="password" maxlength="128" '+(signup?'minlength="8" ':'')+'autocomplete="'+(signup?'new-password':'current-password')+'" required></label>'+
-    '<button type="submit" class="pill-button">'+title+'</button>'+
-    '<p class="auth-notice" role="status" data-auth-notice>'+(authStatus === 'unavailable' ? errors.NEON_AUTH_UNAVAILABLE : '')+'</p></form>'+
-    '<div class="auth-links">'+(type === 'signin' ?
-      '<span>还没有账号？ <button type="button" class="link-button" data-route="signup">注册</button></span>' :
-      '<button type="button" class="link-button" data-route="signin">返回登录</button>')+
-    (user ? '<button type="button" class="link-button" data-action="logout">退出登录</button>' : '')+'</div>');
-}
-
-function accordion(label, symbol, contents) {
-  return '<details class="article-accordion"><summary>'+icon(symbol)+'<span>'+escape(label)+'</span>'+icon('down')+
-    '</summary><div class="accordion-body">'+contents+'</div></details>';
-}
-
-function originalLinks(sources) {
-  return sources.map(source=>{
-    const url = urlOf(source.url,true);
-    if (!url) return '';
-    const date = dateMeta(source.publishedAt);
-    return externalLink(url,icon('external')+'<span><strong>阅读 '+escape(source.name)+' 原文</strong>'+
-      (date?'<small>'+escape(date)+'</small>':'')+'</span>'+icon('next'),'original-link');
-  }).join('');
-}
-
-function storyPage({digestId,position,item,saved,direction,related}) {
-  const covers = media(item);
-  const lead = item.sources[0];
-  const points = item.keyPoints ?? [];
-  const notes = item.sources.map(source=>'<li><strong>'+escape(source.name)+'</strong>'+
-    '<span>'+escape([dateMeta(source.publishedAt)||'发布日期待核实',source.contentKind==='full_text'?'全文':'来源摘要'].join(' · '))+'</span>'+
-    (source.preview?'<p class="source-preview">'+escape(source.preview)+'</p>':'')+'</li>').join('');
-  const feedback = ['more','less'].map(action=>'<button class="outline-button" type="button" data-action="'+action+'" aria-pressed="'+(direction===action)+'">'+
-    icon(action)+'<span>'+(action==='more'?'多看类似':'少看类似')+'</span></button>').join('');
-  return '<article class="reading article-page"'+storyRef(digestId,position)+'>'+
-    '<div class="article-toolbar">'+routeButton('返回简报',digestLink(digestId),'back','link-button')+saveButton(saved,false)+'</div>'+
-    '<header class="article-hero'+(covers.length?' with-cover':'')+'"><div class="article-heading">'+
-    (item.section?'<span class="section-chip">'+escape(sectionLabel(item.section))+'</span>':'')+
-    '<h1>'+escape(item.headline)+'</h1><p class="article-meta">'+escape([lead?.name,dateMeta(lead?.publishedAt)].filter(Boolean).join(' · '))+
-    '</p></div>'+(covers.length?'<figure>'+newsImage(covers[0])+'<figcaption>'+escape(covers[0].name)+'</figcaption></figure>':'')+'</header>'+
-    '<section class="article-overview"><div class="article-heading-line">'+icon(item.summaryFromSource?'brief':'spark')+
-    '<h2>发生了什么</h2><span class="ai-label">'+(item.summaryFromSource?'来源摘要':'AI 摘要')+'</span></div>'+
-    '<p>'+escape(item.summary)+'</p></section>'+
-    '<div class="article-sections">'+
-    (points.length?accordion('关键细节','brief','<ul class="key-points">'+points.map(point=>'<li>'+escape(point)+'</li>').join('')+'</ul>'):'')+
-    (item.whyItMatters?accordion('为什么重要','info','<p>'+escape(item.whyItMatters)+'</p>'):'')+
-    (notes?accordion('新闻来源','external','<ul class="source-notes">'+notes+'</ul>'):'')+
-    (covers.length>1?accordion('报道图片','photo','<div class="article-gallery">'+covers.slice(1,4).map(image=>
-      '<figure>'+newsImage(image)+'<figcaption>'+escape(image.name)+'</figcaption></figure>').join('')+'</div>'):'')+
-    (session.ai?accordion('问这条新闻','chat','<form data-form="ask" class="search-line"><input name="question" aria-label="你的问题" placeholder="输入关于这条新闻的问题" required maxlength="500"><button class="pill-button">提问</button></form><p class="answer-copy" id="answer" role="status"></p>'):'')+
-    '</div><section class="original-links" aria-label="原文链接">'+originalLinks(item.sources)+'</section>'+
-    '<section class="feedback-box"><h2>调整推荐</h2><div class="actions">'+feedback+'</div></section>'+
-    (related.length?'<section class="other-stories"><h2>同一简报</h2>'+storyList(related,false)+'</section>':'')+'</article>';
-}
-
-function historyTabs(route) {
-  return '<nav class="history-tabs" aria-label="历史类别">'+[['history','过往简报','brief'],['reading','阅读记录','history'],['conversations','问答记录','chat']].map(([target,label,symbol])=>
-    '<button type="button" data-route="'+target+'"'+(route===target?' aria-current="page"':'')+'>'+icon(symbol)+'<span>'+label+'</span></button>').join('')+
-    '</nav>';
-}
-
-function historyGroups(rows) {
-  const groups = new Map();
-  for (const entry of rows) {
-    if (!groups.has(entry.conversation_id)) groups.set(entry.conversation_id,[]);
-    groups.get(entry.conversation_id).push(entry);
-  }
-  return [...groups.values()].map(messages => {
-    const question = messages.find(entry => entry.role === 'user');
-    const answer = messages.find(entry => entry.role === 'assistant');
-    if (!question && !answer) return '';
-    return accordion((question ?? answer).content,'chat',
-      '<p class="answer-copy">'+escape(answer?.content ?? '')+'</p><small>'+escape(dateMeta((question ?? answer).created_at))+'</small>');
-  }).join('');
-}
-
-function preferencesForm(profile, delivery) {
-  const p = profile.document;
-  const options = (values, selected) => values.map(([value,label]) => '<option value="'+escape(value)+'"'+(value === selected ? ' selected' : '')+'>'+escape(label)+'</option>').join('');
-  const mapField = (name,label) => '<label class="field"><span>'+label+'</span><input name="'+name+'" value="'+escape(Object.keys(p[name]).join(', '))+'" placeholder="用逗号分隔"></label>';
-  const form = delivery ?
-    '<label class="chip-label"><input name="enabled" type="checkbox"'+(p.deliveryEnabled?' checked':'')+'>每日简报任务</label>'+
-    '<div class="grid-settings"><label class="field"><span>推送时间</span><input name="time" type="time" value="'+escape(p.deliveryTime)+'" required></label>'+
-    '<label class="field"><span>时区</span><input name="zone" value="'+escape(p.timezone)+'" maxlength="80" required></label></div>' :
-    mapField('topics','主题')+mapField('regions','地区')+
-    '<div class="grid-settings"><label class="field"><span>简报语言</span><input name="language" value="'+escape(p.language)+'" minlength="2" maxlength="35" required></label>'+
-    '<label class="field"><span>简报长度</span><select name="length">'+options([['quick','精简'],['normal','标准'],['deep','深度']],p.digestLength)+'</select></label></div>'+
-    '<details><summary>更多偏好</summary><div class="stack">'+mapField('sources','常看来源')+
-    '<label class="field"><span>排除词</span><input name="exclusions" value="'+escape(p.exclusions.join(', '))+'" placeholder="用逗号分隔"></label></div></details>';
-  return '<form class="panel stack" data-version="'+escape(profile.version)+'" data-form="'+(delivery?'delivery':'preferences')+'">'+form+
-    '<button class="pill-button" type="submit">预览更改</button></form>'+
-    (delivery ? '<section class="panel stack"><h2>手机通知</h2>'+
-      (session.push && settings.firebase && settings.vapidKey && 'Notification' in window && 'serviceWorker' in navigator
-        ? '<p class="muted">在手机上授权后，简报会显示在系统通知栏。</p>'+
-          '<div class="actions"><button class="pill-button" type="button" data-action="enable-push">启用手机通知</button>'+
-          '<button class="outline-button" type="button" data-action="test-push">发送测试</button>'+
-          '<button class="link-button" type="button" data-action="remove-push">关闭此设备通知</button></div>'
-        : '<p class="muted">当前环境不支持手机通知，或服务还未配置。</p>')+'</section>' : '');
-}
-
-async function content(route, search) {
-  if (!session) return route === 'home' ? landing : authForm(route === 'signup' ? 'signup' : 'signin');
-  if (route === 'home') {
-    const {digest,savedPositions} = await api('/latest');
-    return hero(digest ? digestTitle(digest.title) : '读懂今天。',digest ? digest.outputStoryCount+' 条精选' : '简报准备好后会显示在这里。',
-      digest ? button('阅读今日简报',digestLink(digest.id)) : button('浏览已归档新闻','discover'))+
-      (digest ? '<div class="home-layout'+(session.ai ? '' : ' single-column')+'"><section><h2>简报精选</h2>'+storyList(items(digest,savedPositions).slice(0,3))+'</section>'+
-        (session.ai ? '<aside class="assistant"><h2>问问 AI</h2><p>打开一条新闻，向 AI 提问。</p>'+button('选择一条新闻',digestLink(digest.id))+'</aside>' : '')+'</div>' : '');
-  }
-  if (route.startsWith('/brief/')) {
-    const {digest,savedPositions} = await api('/digests/'+route.split('/')[2]);
-    const cards = items(digest,savedPositions);
-    return '<div class="editorial-page">'+routeButton('全部简报','history','back','link-button')+
-      heading(digestTitle(digest.title),'<p class="muted">'+escape(dateMeta(digest.generatedAt))+' · '+escape(digest.outputStoryCount)+' 条新闻</p>')+
-      digest.sections.map(section=>'<section class="digest-section"><h2>'+escape(sectionLabel(section.name))+'</h2>'+
-        storyList(cards.filter(item=>item.section===section.name))+'</section>').join('')+'</div>';
-  }
-  if (route.startsWith('/story/')) {
-    const [, ,digestId,position] = route.split('/');
-    return storyPage(await api('/story?'+new URLSearchParams({digestId,position})));
-  }
-  if (route === 'discover') {
-    const {rows,related=[]} = await api('/discover?q='+encodeURIComponent(search));
-    const live = session.fresh ? '<section class="panel stack"><h2>搜索新闻</h2><p class="muted">输入标题或关键词，短标题可加引号。找到的报道会由 AI 筛选并整理。</p>'+
-      '<form class="search-line" data-form="fresh-news"><input name="q" type="search" aria-label="新闻标题或关键词" maxlength="300" required placeholder="例如：NVIDIA、马来西亚经济"><button class="pill-button">'+icon('search')+'<span>搜索新闻</span></button></form>'+
-      '<div class="search-progress"><p id="fresh-news-status" role="status"></p><span id="fresh-news-timing"></span></div>'+
-      '<div id="fresh-news-results" class="stack"></div></section>' : '';
-    return '<div class="editorial-page discover-page">'+heading('发现')+live+'<section class="panel stack"><h2>搜索已有简报</h2><form class="search-line" data-form="search"><input name="q" type="search" aria-label="搜索已有简报" value="'+escape(search)+'" maxlength="300" placeholder="例如：科技、市场"><button class="pill-button">'+icon('search')+'<span>搜索</span></button></form>'+
-      (search && !rows.length ? empty('你的简报里没有找到这条新闻。') : storyList(rows))+
-      (search ? relatedList(related,search) : '')+'</section></div>';
-  }
-  if (route === 'saved') return '<div class="editorial-page">'+heading('收藏')+storyList((await api('/saved')).rows)+'</div>';
-  if (route === 'reading') return '<div class="editorial-page">'+heading('历史')+historyTabs(route)+storyList((await api('/reading')).rows)+'</div>';
-  if (route === 'history') {
-    const {rows} = await api('/digests');
-    return '<div class="editorial-page">'+heading('历史')+historyTabs(route)+
-      (rows.length ? '<div class="history-list">'+rows.map(digest=>'<article class="history-card">'+icon('brief')+
-        '<div><h2>'+escape(digestTitle(digest.title))+'</h2><small>'+escape(dateMeta(digest.generated_at))+' · '+escape(digest.output_story_count)+
-        ' 条新闻</small></div>'+routeButton('阅读',digestLink(digest.id),'next')+'</article>').join('')+'</div>' : empty('还没有简报。'))+'</div>';
-  }
-  if (route === 'conversations') return '<div class="editorial-page">'+heading('历史')+historyTabs(route)+
-    '<div class="article-sections">'+(historyGroups((await api('/conversations')).rows) || empty('还没有问答记录。'))+'</div></div>';
-  if (route === 'profile') return heading('我的')+'<div class="panel">'+row('阅读偏好','主题、地区、语言和简报长度',button('编辑','preferences'))+
-    row('推送与通知','安排简报时间并绑定手机',button('设置','delivery'))+row('用量','本月调用记录',button('查看','usage'))+
-    (session.admin ? row('管理后台','当前授权账号的运营记录',button('打开','admin')) : '')+
-    row('账户',user.email,'<button class="outline-button" type="button" data-action="logout">退出登录</button>')+'</div>';
-  if (route === 'preferences' || route === 'delivery') return heading(route === 'delivery'?'推送与通知':'阅读偏好')+
-    '<div class="reading stack">'+preferencesForm(await api('/preferences'),route === 'delivery')+'</div>';
-  if (route === 'usage') {
-    const {rows} = await api('/usage');
-    return heading('用量')+(rows.length ? '<div class="panel">'+rows.map(entry => row(entry.provider,entry.attempts+' 次请求')).join('')+'</div>' : empty('本月暂无记录。'));
-  }
-  if (route === 'admin') {
-    const {jobs,digests} = await api('/admin');
-    return '<section class="admin-view">'+heading('News Ops · 运营后台')+'<h2>最近 AI 任务</h2>'+
-      (jobs.length ? '<div class="panel">'+jobs.map(job => row(job.job_type+' · '+job.status,dateLabel(job.updated_at),escape(job.error_code ?? ''))).join('')+'</div>' : empty('还没有 AI 任务记录。'))+
-      '<h2>近期简报</h2>'+ (digests.length ? '<div class="panel">'+digests.map(digest => row(digest.title,dateLabel(digest.generated_at),button('查看',digestLink(digest.id)))).join('')+'</div>' : empty('还没有简报。'))+'</section>';
-  }
-  return heading('页面不存在')+button('回到首页','home');
-}
-
-async function go(route, search = '', options = {}) {
-  const turn = ++sequence;
-  if (session && ['signin','signup'].includes(route)) route = 'home';
-  if (!session && !['home','signup','signin'].includes(route)) {
-    returnTo = {route,search};
-    route = 'signin';
-  }
-  view = route;
-  const params = new URLSearchParams({view:route});
-  if (route === 'discover' && search) params.set('q',search);
-  const hash = '#'+params;
-  if (options.history !== 'skip' && location.hash !== hash) {
-    if (options.history === 'replace') history.replaceState(null,'',hash);
-    else history.pushState(null,'',hash);
-  }
-  setNavigation();
-  screen.setAttribute('aria-busy','true');
-  screen.innerHTML = '<p class="muted" role="status">正在加载…</p>';
-  try {
-    const html = await content(route,search);
-    if (turn !== sequence) return;
-    screen.innerHTML = html;
-    const story = storyReference(screen.querySelector('article.article-page'));
-    if (story) api('/story/read',story).catch(() => {});
+    const [session, prefs] = await Promise.all([api('/session'), api('/preferences')]);
+    state.session = session;
+    state.prefs = prefs.document;
+    setLanguage(uiLanguage(prefs.document.language), false);
   } catch (error) {
-    if (turn === sequence) screen.innerHTML = heading('暂时无法加载')+empty(explainError(error))+
-      '<button type="button" class="outline-button" data-action="retry">重试</button>';
-  } finally {
-    if (turn === sequence) {
-      screen.removeAttribute('aria-busy');
-      if (options.focus !== false) screen.focus();
+    state.accountError = error;
+  }
+}
+async function refreshSession() {
+  try { state.session = await api('/session'); } catch { /* 额度显示稍后再更新 */ }
+}
+
+/** 保存偏好：后端要求先预览（propose）再确认（decide），并检查版本，避免多设备互相覆盖。 */
+function savePreferences(patch) {
+  const job = state.saving.then(async () => {
+    const {document, version} = await api('/preferences');
+    const preferences = {...document, ...patch};
+    try {
+      const proposal = await api('/preferences/propose', {preferences, version});
+      await api('/preferences/decide', {id: proposal.id, decision: 'confirm'});
+    } catch (error) {
+      if (error.message !== 'NO_CHANGE') throw error;
     }
+    state.prefs = preferences;
+    return preferences;
+  });
+  state.saving = job.catch(() => {});
+  return job;
+}
+
+function setLanguage(lang, persist = true) {
+  state.lang = lang;
+  localStorage.setItem('nai-lang', lang);
+  document.documentElement.lang = {zh: 'zh-Hans', en: 'en', ms: 'ms'}[lang];
+  if (persist && state.prefs) {
+    state.feed = freshFeed('');
+    state.cards.clear();
+    state.asks.clear();
+    return savePreferences({language: LANGS.find(l => l.id === lang).pref});
   }
 }
 
-window.addEventListener('popstate',() => {
-  const target = readLocation();
-  void go(target.route,target.search,{history:'skip'});
+// ---------- 路由 ----------
+function parseHash() {
+  const raw = location.hash.replace(/^#/, '') || '/';
+  const [path, query = ''] = raw.split('?');
+  return {path, params: new URLSearchParams(query)};
+}
+function go(path, replace = false) {
+  const target = '#' + path;
+  if (location.hash === target) return render();
+  if (replace) { history.replaceState(null, '', target); render(); }
+  else location.hash = target;
+}
+addEventListener('hashchange', () => render());
+
+function guard({path}) {
+  const guest = ['/', '/signin', '/signup'];
+  if (!state.session) return guest.includes(path) ? null : '/';
+  if (!state.prefs?.onboarded) return path.startsWith('/welcome') || path === '/generating' ? null : '/welcome/1';
+  if (guest.includes(path)) return '/feed';
+  return null;
+}
+
+let renderToken = 0;
+async function render() {
+  const token = ++renderToken;
+  const route = parseHash();
+  const redirect = state.auth === 'checking' ? null : guard(route);
+  if (redirect) return go(redirect, true);
+  const {path, params} = route;
+  document.body.dataset.theme = path.startsWith('/feed') ? 'dark' : 'light';
+  try {
+    if (state.auth === 'checking') return paint(splash());
+    if (path === '/') return paint(landing());
+    if (path === '/signin' || path === '/signup') return paint(authPage(path.slice(1)));
+    if (path.startsWith('/welcome/')) return paint(onboardingPage(Number(path.split('/')[2]) || 1));
+    if (path === '/generating') return await generatingPage(token);
+    if (path.startsWith('/feed')) return feedPage(decodeURIComponent(path.split('/')[2] ?? ''));
+    if (path.startsWith('/card/')) return await cardPage(path.split('/')[2], params.get('ask') === '1', token);
+    if (path === '/search') return paint(searchPage(params.get('q') ?? ''));
+    if (path === '/saved') return await savedPage(token);
+    if (path === '/me') return paint(mePage());
+    return go(state.session ? '/feed' : '/', true);
+  } catch (error) {
+    if (token === renderToken) paint(screen(`<div class="center-state"><p>${esc(errorText(error))}</p><button class="btn" data-act="reload">${t('feed.retry')}</button></div>`, true));
+  }
+}
+function paint(html) {
+  root.innerHTML = html;
+  root.querySelector('[autofocus]')?.focus();
+}
+const screen = (body, nav = false, active = '') => `<div class="screen">${body}${nav ? dock(active) : ''}</div>`;
+function dock(active) {
+  const items = [['/feed', 'feed', 'nav.feed'], ['/search', 'search', 'nav.search'], ['/saved', 'bookmark', 'nav.saved'], ['/me', 'user', 'nav.me']];
+  return `<nav class="dock" aria-label="Main">${items.map(([path, symbol, key]) =>
+    `<button type="button" data-go="${path}" ${active === path ? 'aria-current="page"' : ''}><span class="bar" aria-hidden="true"></span>${icon(symbol, 20)}<span>${t(key)}</span></button>`).join('')}</nav>`;
+}
+const splash = () => `<div class="screen center-state"><span class="brand-mark big" aria-hidden="true"></span><p>${t('feed.loading')}</p></div>`;
+
+// ---------- 落地页、注册、登录 ----------
+function langSwitch() {
+  return `<label class="lang-switch"><span class="sr">Language</span><select data-change="ui-lang">${LANGS.map(l =>
+    `<option value="${l.id}" ${l.id === state.lang ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>`;
+}
+function landing() {
+  const points = [1, 2, 3].map(n => `<li><span class="num" aria-hidden="true">${n}</span><span><strong>${t(`landing.p${n}.t`)}</strong><small>${t(`landing.p${n}.b`)}</small></span></li>`).join('');
+  return `<div class="screen landing">
+    <header class="top-bar"><span class="brand"><span class="brand-mark" aria-hidden="true"></span>AI News Agent</span>${langSwitch()}</header>
+    <section class="landing-hero"><p class="kicker">${t('brand.tag')}</p><h1>${t('landing.title')}</h1><p>${t('landing.copy')}</p></section>
+    <ul class="points">${points}</ul>
+    <div class="actions"><button class="btn btn-yellow" data-go="/signup">${t('landing.signup')}</button>
+      <button class="btn btn-ghost-light" data-go="/signin">${t('landing.signin')}</button></div>
+  </div>`;
+}
+function authPage(type) {
+  const signup = type === 'signup';
+  let body;
+  if (state.auth !== 'ready') {
+    body = state.auth === 'disabled' ? `<p class="notice">${t('err.NEON_AUTH_NOT_CONFIGURED')}</p>`
+      : `<p class="notice">${t('auth.unavailable')}</p><button class="btn" data-act="reconnect">${t('auth.retry')}</button>`;
+  } else if (state.user && !state.session) {
+    body = `<p class="notice">${t('auth.accountError')} ${esc(errorText(state.accountError))}</p><button class="btn" data-act="reconnect">${t('auth.retry')}</button>
+      <button class="btn btn-ghost" data-act="signout">${t('me.signout')}</button>`;
+  } else {
+    body = `<form class="form" data-form="${type}">
+      ${signup ? `<label>${t('auth.name')}<input name="name" autocomplete="name" maxlength="80" required></label>` : ''}
+      <label>${t('auth.email')}<input name="email" type="email" autocomplete="email" required ${signup ? '' : 'autofocus'}></label>
+      <label>${t('auth.password')}<input name="password" type="password" minlength="8" autocomplete="${signup ? 'new-password' : 'current-password'}" required>
+        ${signup ? `<small>${t('auth.passwordHint')}</small>` : ''}</label>
+      <p class="form-error" role="alert"></p>
+      <button class="btn btn-primary" type="submit">${t(signup ? 'auth.signup' : 'auth.signin')}</button>
+    </form>
+    <button class="link" data-go="${signup ? '/signin' : '/signup'}">${t(signup ? 'auth.toSignin' : 'auth.toSignup')}</button>`;
+  }
+  return `<div class="screen page auth">
+    <header class="top-bar"><button class="icon-btn" data-go="/" aria-label="${t('back')}">${icon('back')}</button>${langSwitch()}</header>
+    <h1>${t(signup ? 'auth.signup' : 'auth.signin')}</h1>${body}</div>`;
+}
+
+// ---------- 首次设置 ----------
+function onboardingState() {
+  if (!state.onboarding) {
+    const prefs = state.prefs ?? {};
+    const topics = new Set(Object.entries(prefs.topics ?? {}).filter(([, weight]) => weight > 0).map(([key]) => key).filter(key => TOPICS.some(topic => topic.id === key)));
+    state.onboarding = {lang: state.lang, topics, country: prefs.feedCountry ?? 'MY'};
+  }
+  return state.onboarding;
+}
+function progress(step) {
+  return `<div class="steps"><span>${t('step', {n: step})}</span><div class="step-bar" aria-hidden="true">${[1, 2, 3].map(n => `<span ${n <= step ? 'class="on"' : ''}></span>`).join('')}</div></div>`;
+}
+function onboardingPage(step) {
+  const onb = onboardingState();
+  const backButton = step > 1 ? `<button class="icon-btn" data-go="/welcome/${step - 1}" aria-label="${t('back')}">${icon('back')}</button>` : '';
+  if (step === 1) {
+    return `<div class="screen page onboarding"><header class="top-bar">${backButton}${progress(1)}</header>
+      <h1>${t('onb.lang.title')}</h1><p class="muted">${t('onb.lang.sub')}</p>
+      <div class="choices">${LANGS.map(l => `<button type="button" class="choice" data-act="onb-lang" data-value="${l.id}" aria-pressed="${onb.lang === l.id}">
+        <span class="tag" aria-hidden="true">${l.tag}</span><span><strong>${esc(l.name)}</strong><small>${esc(l.note)}</small></span><span class="tick" aria-hidden="true">${icon('check', 16)}</span></button>`).join('')}</div>
+      <p class="muted small">${t('onb.lang.note')}</p>
+      <div class="actions"><button class="btn btn-primary" data-go="/welcome/2">${t('next')}</button></div></div>`;
+  }
+  if (step === 2) {
+    return `<div class="screen page onboarding"><header class="top-bar">${backButton}${progress(2)}</header>
+      <h1>${t('onb.topics.title')}</h1><p class="muted">${t('onb.topics.sub')}</p>
+      <div class="chips">${TOPICS.map(topic => `<button type="button" class="chip" data-act="onb-topic" data-value="${topic.id}" aria-pressed="${onb.topics.has(topic.id)}">${esc(topic[state.lang])}</button>`).join('')}</div>
+      <h2 class="label">${t('onb.country')}</h2>
+      <div class="segmented two">${['MY', 'WORLD'].map(c => `<button type="button" data-act="onb-country" data-value="${c}" aria-pressed="${onb.country === c}"><strong>${t('country.' + c)}</strong><small>${t(`country.${c}.note`)}</small></button>`).join('')}</div>
+      <div class="actions"><button class="btn btn-primary" data-go="/welcome/3" ${onb.topics.size < 3 ? 'disabled' : ''}>${t('onb.topics.next', {n: onb.topics.size})}</button></div></div>`;
+  }
+  const pushReady = pushAvailable();
+  return `<div class="screen page onboarding"><header class="top-bar">${backButton}${progress(3)}</header>
+    <h1>${t('onb.notify.title')}</h1><p class="muted">${t('onb.notify.sub')}</p>
+    <section class="panel notify-panel"><span class="bell" aria-hidden="true">${icon('heart', 22)}</span>
+      ${pushReady ? `<button class="btn" data-act="onb-push">${t('onb.notify.allow')}</button>` : `<p class="muted small">${t('onb.notify.unavailable')}</p>`}</section>
+    <div class="actions"><button class="btn btn-primary" data-act="onb-finish">${t('onb.finish')}</button>
+      ${pushReady ? `<button class="btn btn-ghost" data-act="onb-finish">${t('onb.notify.skip')}</button>` : ''}</div></div>`;
+}
+async function finishOnboarding(button) {
+  const onb = onboardingState();
+  if (onb.topics.size < 3) return go('/welcome/2');
+  button.disabled = true;
+  try {
+    let timezone = 'Asia/Kuala_Lumpur';
+    try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || timezone; } catch { /* 用默认 */ }
+    await savePreferences({
+      language: LANGS.find(l => l.id === onb.lang).pref,
+      topics: Object.fromEntries([...onb.topics].map(id => [id, 4])),
+      feedCountry: onb.country, timezone, onboarded: true,
+    });
+    state.onboarding = null;
+    state.feed = freshFeed('');
+    go('/generating', true);
+  } catch (error) {
+    button.disabled = false;
+    toast(errorText(error), 'error');
+  }
+}
+async function generatingPage(token) {
+  const topics = Object.keys(state.prefs?.topics ?? {}).map(topicName).join('、');
+  const steps = ['gen.s1', 'gen.s2', 'gen.s3', 'gen.s4'];
+  paint(`<div class="screen page generating"><span class="brand-mark big pulse" aria-hidden="true"></span>
+    <h1>${t('gen.title')}</h1><p class="muted">${esc(t('gen.sub', {topics}))}</p>
+    <ol class="gen-steps">${steps.map((key, i) => `<li data-step="${i}"><span class="mark" aria-hidden="true"></span>${t(key)}</li>`).join('')}</ol></div>`);
+  const mark = n => root.querySelectorAll('.gen-steps li').forEach((li, i) => li.classList.toggle('done', i < n));
+  let n = 0;
+  const timer = setInterval(() => mark(Math.min(3, ++n)), 700);
+  await Promise.all([loadMoreFeed(), new Promise(resolve => setTimeout(resolve, 2400))]);
+  clearInterval(timer);
+  if (token !== renderToken) return;
+  mark(4);
+  setTimeout(() => { if (token === renderToken) go('/feed', true); }, 400);
+}
+
+// ---------- 推荐流 ----------
+function channels(active) {
+  const mine = Object.keys(state.prefs?.topics ?? {}).filter(id => TOPICS.some(topic => topic.id === id));
+  const list = [['', t('feed.all')], ...mine.map(id => [id, topicName(id)]), ...TOPICS.filter(topic => !mine.includes(topic.id)).map(topic => [topic.id, topic[state.lang]])];
+  return `<nav class="channels" aria-label="Channels">${list.map(([id, name]) =>
+    `<button type="button" data-go="/feed${id ? '/' + id : ''}" ${id === active ? 'aria-current="true"' : ''}>${esc(name)}</button>`).join('')}</nav>`;
+}
+function feedPage(topic) {
+  if (state.feed.topic !== topic) state.feed = freshFeed(topic);
+  const feed = state.feed;
+  paint(`<div class="screen feed">
+    <header class="feed-top">${channels(topic)}<button class="icon-btn light" data-go="/search" aria-label="${t('nav.search')}">${icon('search')}</button></header>
+    <div class="reel" id="reel" tabindex="0">${feed.items.map(slide).join('')}<div class="reel-sentinel" id="reel-tail">${tailState()}</div></div>
+    ${dock('/feed')}</div>`);
+  const reel = root.querySelector('#reel');
+  watchReel(reel);
+  if (feed.index) reel.querySelector(`[data-slide="${feed.index}"]`)?.scrollIntoView({block: 'start'});
+  if (!feed.items.length && !feed.done) loadMoreFeed();
+}
+function tailState() {
+  const feed = state.feed;
+  if (feed.error) return `<div class="center-state light"><p>${esc(errorText(feed.error))}</p><button class="btn btn-yellow" data-act="feed-retry">${t('feed.retry')}</button></div>`;
+  if (feed.done && !feed.items.length) return `<div class="center-state light"><p>${t('feed.empty')}</p></div>`;
+  if (feed.done) return endSlide(true);
+  return `<div class="center-state light"><span class="spinner" aria-hidden="true"></span><p>${t('feed.loading')}</p></div>`;
+}
+function endSlide(final) {
+  return `<section class="end-slide"><h2>${t('feed.end.title')}</h2><p>${t('feed.end.body')}</p>
+    <div class="end-links">
+      <button data-act="scroll-top"><strong>${t('feed.end.topics')}</strong><small>${t('feed.end.topicsSub')}</small>${icon('arrow', 18)}</button>
+      <button data-go="/search"><strong>${t('feed.end.search')}</strong><small>${t('feed.end.searchSub')}</small>${icon('arrow', 18)}</button>
+    </div>${final ? `<button class="link light" data-go="/me">${t('feed.end.settings')}</button>` : ''}</section>`;
+}
+/** 推荐流里的一页：新闻卡片、会员提示或「已看完」提示。 */
+function slide(entry, position) {
+  const n = position + 1;
+  const wrap = (inner, extra = '') => `<section class="slide" data-slide="${position}" ${extra}>${inner}
+    <button type="button" class="next-hint" data-act="next">${icon('up', 16)}${t('feed.next', {n})}</button></section>`;
+  if (entry.type === 'upsell') {
+    return wrap(`<article class="card upsell"><span class="badge yellow">PRO</span><h2>${t('feed.upsell.title', {n: FREE_AI_CARDS})}</h2>
+      <p>${t('feed.upsell.body')}</p><div class="actions"><button class="btn btn-primary" data-go="/me">${t('feed.upsell.cta')}</button>
+      <button class="btn btn-ghost" data-act="next">${t('feed.upsell.continue')}</button></div></article>`);
+  }
+  if (entry.type === 'end') return wrap(endSlide(false));
+  const item = entry.item;
+  const sources = item.sources ?? [];
+  const names = sources.slice(0, 3).map(s => s.name).join(' · ');
+  const body = item.kind === 'ai'
+    ? `<ul class="points">${(item.points ?? []).map(p => `<li>${esc(p)}</li>`).join('')}</ul>`
+    : `${item.originalTitle && item.originalTitle !== item.headline ? `<p class="original"><span>${t('feed.original')}</span> ${esc(item.originalTitle)}</p>` : ''}
+       ${item.snippet ? `<p class="snippet">${esc(item.snippet)}</p>` : ''}`;
+  return wrap(`<article class="card" data-card="${esc(item.id)}">
+    ${hero(item)}
+    <div class="card-tags"><span class="badge dark">${esc(item.section || topicName(item.topics?.[0]))}</span><span class="badge light">${esc(ago(item.publishedAt))}</span>
+      ${item.kind === 'plain' ? `<span class="badge muted">${t('feed.plain')}</span>` : ''}</div>
+    <div class="card-body" data-go="/card/${esc(item.id)}">
+      <h2>${esc(item.headline)}</h2>${body}
+      ${names ? `<p class="sources">${esc(t('feed.sources', {names, n: sources.length}))}</p>` : ''}
+      ${item.reason ? `<p class="why">${esc(t('feed.why', {reason: item.reason}))}</p>` : ''}
+    </div>
+    <div class="rail">
+      <button type="button" class="rail-btn" data-act="save" data-id="${esc(item.id)}" aria-pressed="${Boolean(item.saved)}" aria-label="${t('act.save')}">${icon('save')}</button>
+      <button type="button" class="rail-btn" data-act="more" data-id="${esc(item.id)}" aria-pressed="${item.feedback === 'more'}" aria-label="${t('act.more')}">${icon('heart')}</button>
+      <button type="button" class="rail-btn" data-act="less" data-id="${esc(item.id)}" aria-pressed="${item.feedback === 'less'}" aria-label="${t('act.less')}">${icon('ban')}</button>
+      <button type="button" class="rail-btn ai" data-go="/card/${esc(item.id)}?ask=1" aria-label="${t('act.ai')}">AI</button>
+      <button type="button" class="rail-btn go" data-go="/card/${esc(item.id)}" aria-label="${t('act.open')}">${icon('arrow')}</button>
+    </div></article>`, `aria-label="${esc(item.headline)}"`);
+}
+let reelObserver;
+function watchReel(reel) {
+  reelObserver?.disconnect();
+  reelObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      if (entry.target.id === 'reel-tail') { loadMoreFeed(); continue; }
+      state.feed.index = Number(entry.target.dataset.slide);
+      if (state.feed.index >= state.feed.items.length - 3) loadMoreFeed();
+    }
+  }, {root: reel, threshold: 0.6});
+  reel.querySelectorAll('.slide, #reel-tail').forEach(node => reelObserver.observe(node));
+}
+async function loadMoreFeed() {
+  const feed = state.feed;
+  if (feed.loading || feed.done) return;
+  feed.loading = true;
+  feed.error = null;
+  const before = feed.items.length;
+  try {
+    const result = await api('/feed' + (feed.topic ? '?topic=' + encodeURIComponent(feed.topic) : ''));
+    if (state.feed !== feed) return;
+    feed.plan = result.plan;
+    const added = [];
+    if (result.exhausted && !feed.endShown && feed.items.length && result.items.length) { feed.endShown = true; added.push({type: 'end'}); }
+    for (const item of result.items) {
+      if (item.kind === 'plain' && result.plan === 'free' && !feed.upsellShown) { feed.upsellShown = true; added.push({type: 'upsell'}); }
+      added.push({type: 'item', item});
+    }
+    if (!result.items.length) feed.done = true;
+    feed.items.push(...added);
+    if (result.items.some(item => item.kind === 'ai')) refreshSession();
+  } catch (error) {
+    if (state.feed === feed) feed.error = error;
+  } finally {
+    feed.loading = false;
+  }
+  appendSlides(feed, before);
+}
+function appendSlides(feed, from) {
+  const reel = root.querySelector('#reel');
+  const tail = reel?.querySelector('#reel-tail');
+  if (!reel || !tail || state.feed !== feed) return;
+  tail.insertAdjacentHTML('beforebegin', feed.items.slice(from).map((entry, i) => slide(entry, from + i)).join(''));
+  tail.innerHTML = tailState();
+  watchReel(reel);
+}
+function feedItem(id) {
+  return state.feed.items.find(entry => entry.item?.id === id)?.item ?? state.cards.get(id)?.item;
+}
+function scrollReel(step) {
+  const reel = root.querySelector('#reel');
+  if (reel) reel.scrollBy({top: step * reel.clientHeight, behavior: 'smooth'});
+}
+
+// 收藏、多推/少推：先改界面，失败再改回来。
+async function cardAction(button) {
+  const id = button.dataset.id;
+  const action = button.dataset.act;
+  const item = feedItem(id) ?? {};
+  const detail = state.cards.get(id)?.item;
+  const targets = [item, detail].filter(Boolean);
+  const previous = {saved: item.saved, feedback: item.feedback};
+  try {
+    if (action === 'save') {
+      const saved = !item.saved;
+      targets.forEach(target => { target.saved = saved; });
+      syncButtons(id);
+      await api(`/feed/cards/${id}/save`, {saved});
+      toast(saved ? t('act.saved') : t('act.undone'));
+    } else {
+      const feedback = item.feedback === action ? null : action;
+      targets.forEach(target => { target.feedback = feedback; });
+      syncButtons(id);
+      await api(`/feed/cards/${id}/feedback`, {feedback});
+      toast(feedback ? t(feedback === 'more' ? 'act.moreDone' : 'act.lessDone') : t('act.undone'));
+    }
+  } catch (error) {
+    targets.forEach(target => Object.assign(target, previous));
+    syncButtons(id);
+    toast(errorText(error), 'error');
+  }
+}
+function syncButtons(id) {
+  const item = feedItem(id);
+  if (!item) return;
+  root.querySelectorAll(`[data-id="${id}"]`).forEach(button => {
+    const act = button.dataset.act;
+    button.setAttribute('aria-pressed', String(act === 'save' ? Boolean(item.saved) : item.feedback === act));
+    const label = button.querySelector('.label');
+    if (label && act === 'save') label.textContent = item.saved ? t('act.saved') : t('act.save');
+  });
+}
+
+// ---------- 卡片详情 + 问 AI ----------
+async function cardPage(id, askOpen, token) {
+  if (!/^[0-9a-f-]{36}$/.test(id ?? '')) return go('/feed', true);
+  let detail = state.cards.get(id);
+  if (!detail) {
+    paint(screen(`<div class="center-state"><span class="spinner" aria-hidden="true"></span></div>`));
+    detail = await api('/feed/cards/' + id);
+    state.cards.set(id, detail);
+    const inFeed = state.feed.items.find(entry => entry.item?.id === id);
+    if (inFeed && detail.item.kind === 'ai') inFeed.item = {...inFeed.item, ...detail.item};
+    if (detail.item.kind === 'ai') refreshSession();
+  }
+  if (token !== renderToken) return;
+  paint(storyHtml(detail, askOpen));
+  if (askOpen) root.querySelector('.ask-input')?.focus();
+}
+function storyHtml(detail, askOpen) {
+  const item = detail.item;
+  const sources = item.sources ?? [];
+  const tabs = item.kind === 'ai'
+    ? [['points', t('story.points')], ['why', t('story.why')], ['sources', t('story.sources')]]
+    : [['sources', t('story.sources')]];
+  const tab = (key) => {
+    if (key === 'points') return `<ul class="points big">${(item.points ?? []).map(p => `<li>${esc(p)}</li>`).join('')}</ul>`;
+    if (key === 'why') return `<p class="lead">${esc(item.whyItMatters)}</p>`;
+    return `<div class="quotes">${sources.map((s, i) => `<blockquote><cite>[${i + 1}] ${esc(s.name)}</cite><p>${esc(s.preview || t('story.noPreview'))}</p></blockquote>`).join('')}</div>`;
+  };
+  return `<div class="screen story">
+    <div class="story-hero">${hero(item, 'story-image')}
+      <div class="story-bar"><button class="icon-btn glass" data-act="back" aria-label="${t('back')}">${icon('back')}</button>
+        <span class="spacer"></span>
+        <button class="icon-btn glass" data-act="save" data-id="${esc(item.id)}" aria-pressed="${Boolean(item.saved)}" aria-label="${t('act.save')}">${icon('save')}</button>
+        <button class="icon-btn glass" data-act="share" aria-label="${t('act.share')}">${icon('share')}</button></div></div>
+    <div class="story-body">
+      <div class="meta"><span class="badge blue">${esc(item.section || topicName(item.topics?.[0]))}</span><span>${esc(t('story.ago', {t: ago(item.publishedAt), n: sources.length}))}</span></div>
+      <h1>${esc(item.headline)}</h1>
+      ${item.kind === 'plain' && item.originalTitle !== item.headline ? `<p class="original"><span>${t('feed.original')}</span> ${esc(item.originalTitle)}</p>` : ''}
+      ${detail.aiLocked ? `<div class="locked"><p>${t('story.locked')}</p><button class="btn btn-small" data-go="/me">${t('feed.upsell.cta')}</button></div>` : ''}
+      <div class="tabs" role="tablist">${tabs.map(([key, name], i) => `<button role="tab" data-act="tab" data-tab="${key}" aria-selected="${i === 0}">${name}</button>`).join('')}</div>
+      ${tabs.map(([key], i) => `<div class="tab-panel" data-panel="${key}" ${i ? 'hidden' : ''}>${tab(key)}</div>`).join('')}
+      <section class="read-list"><h2>${t('story.read')}</h2>${sources.map((s, i) => {
+        const url = safeUrl(s.url);
+        return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer"><span class="n">[${i + 1}]</span><span class="name">${esc(s.name)}</span><small>${esc(ago(s.publishedAt))}</small>${icon('ext', 16)}</a>` : '';
+      }).join('')}</section>
+      <div class="story-actions">
+        <button class="btn btn-ghost btn-small" data-act="more" data-id="${esc(item.id)}" aria-pressed="${item.feedback === 'more'}">${icon('heart', 16)}${t('act.more')}</button>
+        <button class="btn btn-ghost btn-small" data-act="less" data-id="${esc(item.id)}" aria-pressed="${item.feedback === 'less'}">${icon('ban', 16)}${t('act.less')}</button>
+      </div>
+    </div>
+    <div class="ask-dock">${state.session?.ai ? `<div class="preset-row">${detail.presets.map(p => `<button class="chip small" data-act="ask-preset" data-preset="${p.id}">${esc(p.text)}</button>`).join('')}</div>
+      <button class="ask-open" data-act="ask-open">${icon('send', 16)}<span>${t('story.askPlaceholder')}</span></button>` : `<p class="muted small">${t('ask.off')}</p>`}</div>
+    ${askOpen && state.session?.ai ? askSheet(detail) : ''}
+  </div>`;
+}
+function askSheet(detail) {
+  const item = detail.item;
+  const log = state.asks.get(item.id) ?? [];
+  const limits = state.session?.limits ?? {};
+  const left = Math.max(0, (limits.ask ?? 0) - (state.session?.used?.ask ?? 0));
+  const messages = log.map(m => m.role === 'user' ? `<p class="msg user">${esc(m.text)}</p>`
+    : m.role === 'pending' ? `<div class="msg ai pending"><span class="spinner small" aria-hidden="true"></span>${t('ask.thinking')}</div>`
+      : m.role === 'error' ? `<p class="msg ai error">${esc(m.text)}</p>`
+        : `<div class="msg ai"><p>${esc(m.answer)}</p>
+          ${m.citations?.length ? `<div class="cites"><span>${t('ask.cite')}</span>${m.citations.map(c => {
+            const url = safeUrl(c.url);
+            return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">[${c.n}] ${esc(c.name)}</a>` : `<span>[${c.n}] ${esc(c.name)}</span>`;
+          }).join('')}</div>` : ''}
+          ${m.notCovered ? `<small>${esc(t('ask.notCovered', {text: m.notCovered}))}</small>` : ''}</div>`).join('');
+  return `<div class="sheet-backdrop" data-act="ask-close"></div>
+  <section class="sheet" role="dialog" aria-modal="true" aria-label="${t('ask.title')}">
+    <header class="sheet-head"><span class="ai-badge" aria-hidden="true">AI</span><div><strong>${t('ask.title')}</strong>
+      <small>${esc(t('ask.sub', {n: item.sources?.length ?? 0}))}</small></div>
+      <button class="icon-btn" data-act="ask-close" aria-label="${t('ask.close')}">${icon('close')}</button></header>
+    <div class="sheet-context"><small>${t('ask.discussing')}</small><strong>${esc(item.headline)}</strong></div>
+    <div class="messages" id="messages">${messages}
+      <div class="suggest"><small>${t('ask.suggest')}</small><div class="preset-row wrap">${detail.presets.map(p =>
+        `<button class="chip small" data-act="ask-preset" data-preset="${p.id}">${esc(p.text)}</button>`).join('')}</div>
+        <button class="link" data-act="ask-search">${t('ask.more')}</button></div></div>
+    <form class="ask-form" data-form="ask"><input class="ask-input" name="question" maxlength="300" autocomplete="off" placeholder="${t('story.askPlaceholder')}" required>
+      <button class="icon-btn send" type="submit" aria-label="${t('ask.send')}">${icon('send')}</button></form>
+    <p class="quota-note">${state.session?.limits ? t('ask.left', {n: left}) : t('ask.unlimited')}</p>
+  </section>`;
+}
+async function ask(cardId, input) {
+  const detail = state.cards.get(cardId);
+  if (!detail) return;
+  const log = state.asks.get(cardId) ?? [];
+  state.asks.set(cardId, log);
+  const label = input.preset ? detail.presets.find(p => p.id === input.preset)?.text : input.question;
+  log.push({role: 'user', text: label}, {role: 'pending'});
+  redrawAsk(detail);
+  try {
+    const answer = await api(`/feed/cards/${cardId}/ask`, {requestId: crypto.randomUUID(), ...input});
+    log.splice(log.length - 1, 1, {role: 'ai', ...answer});
+    if (input.question) await refreshSession();
+  } catch (error) {
+    log.splice(log.length - 1, 1, {role: 'error', text: errorText(error)});
+  }
+  redrawAsk(detail);
+}
+function redrawAsk(detail) {
+  if (!parseHash().path.startsWith('/card/' + detail.item.id)) return;
+  const typed = root.querySelector('.ask-input')?.value ?? '';
+  paint(storyHtml(detail, true));
+  const input = root.querySelector('.ask-input');
+  if (input) { input.value = typed; input.focus(); }
+  const box = root.querySelector('#messages');
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+// ---------- 搜索 ----------
+function recentSearches() {
+  try { return JSON.parse(localStorage.getItem('nai-recent') || '[]').slice(0, 8); } catch { return []; }
+}
+function remember(query) {
+  const list = [query, ...recentSearches().filter(q => q !== query)].slice(0, 8);
+  localStorage.setItem('nai-recent', JSON.stringify(list));
+}
+function searchPage(query) {
+  const s = state.search;
+  const limits = state.session?.limits;
+  const left = Math.max(0, (limits?.search ?? 0) - (state.session?.used?.search ?? 0));
+  const showing = s.q && s.q === query;
+  const recent = recentSearches();
+  return screen(`<div class="page search">
+    <h1>${t('search.title')}</h1>
+    <form class="search-form" data-form="search" role="search"><span class="search-icon">${icon('search', 18)}</span>
+      <input name="q" value="${esc(query)}" maxlength="300" placeholder="${t('search.placeholder')}" autocomplete="off" ${showing ? '' : 'autofocus'} required>
+      <button class="btn btn-primary btn-small" type="submit" ${s.running ? 'disabled' : ''}>${t('search.go')}</button></form>
+    <p class="quota-note left">${state.session?.fresh ? `${t('search.left', {n: left})} · ${t('search.freeNote')}` : t('search.off')}</p>
+    <div id="search-results">${showing ? searchResults() : `
+      ${recent.length ? `<section class="block"><div class="block-head"><h2>${t('search.recent')}</h2><button class="link" data-act="clear-recent">${t('search.clear')}</button></div>
+        <div class="chips">${recent.map(q => `<button class="chip" data-act="search-again" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div></section>` : ''}
+      <section class="block"><h2>${t('search.topics')}</h2><div class="chips">${TOPICS.map(topic =>
+        `<button class="chip" data-act="search-again" data-q="${esc(topic[state.lang])}">${esc(topic[state.lang])}</button>`).join('')}</div></section>`}</div>
+  </div>`, true, '/search');
+}
+function searchResults() {
+  const s = state.search;
+  const result = s.result;
+  const elapsed = ((s.finished || performance.now()) - s.started) / 1000;
+  const status = s.running
+    ? `<p class="search-status"><span class="spinner small" aria-hidden="true"></span>${t(s.stage === 'generation' ? 'search.writing' : s.related.length ? 'search.related' : 'search.finding')} · ${t('search.elapsed', {s: elapsed.toFixed(1)})}</p>`
+    : s.error ? `<p class="search-status warn">${esc(errorText(s.error))}</p>`
+      : result?.source === 'cache' ? `<p class="search-status ok">${t('search.fromCache')}</p>`
+        : result?.source === 'pool' ? `<p class="search-status ok">${t('search.fromPool')}</p>`
+          : result?.warning ? `<p class="search-status warn">${esc(errorText(result.warning))}</p>` : '';
+  const cards = result?.cards ?? s.error?.data?.cards ?? [];
+  const briefing = result?.briefing ? briefingHtml(result.briefing, elapsed) : '';
+  const related = result?.related ?? s.related;
+  const nothing = !s.running && !briefing && !cards.length && !related.length;
+  return `${status}${briefing}
+    ${!s.running && result && !result.briefing && result.source === 'live' && related.length && !result.warning ? `<p class="muted small">${t('search.noBriefing')}</p>` : ''}
+    ${cards.length ? `<section class="block"><h2>${t('search.pool')}</h2><div class="mini-cards">${cards.map(miniCard).join('')}</div></section>` : ''}
+    ${related.length ? `<section class="block"><h2>${t('search.archive')}</h2><div class="link-list">${related.map(r => {
+      const url = safeUrl(r.url);
+      return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(r.title)}</strong><small>${esc(r.source)} · ${esc(ago(r.published_at))}</small>${icon('ext', 16)}</a>` : '';
+    }).join('')}</div></section>` : ''}
+    ${nothing ? `<p class="muted">${t('search.none')}</p>` : ''}
+    ${!s.running ? `<a class="link" href="https://search.brave.com/news?q=${encodeURIComponent(s.q)}" target="_blank" rel="noopener noreferrer">${t('search.brave')}</a>` : ''}`;
+}
+function briefingHtml(briefing, elapsed) {
+  const items = briefing.sections.flatMap(section => section.items);
+  const sources = [];
+  const number = source => {
+    let index = sources.findIndex(s => s.url === source.url);
+    if (index < 0) { sources.push(source); index = sources.length - 1; }
+    return index + 1;
+  };
+  const points = items.map(item => {
+    const cites = [...new Set((item.sources ?? []).map(number))];
+    return `<li><span class="num" aria-hidden="true"></span><div><strong>${esc(item.headline)}</strong>
+      <p>${esc(item.summary)} ${cites.map(n => `<a class="cite" href="#src-${n}">[${n}]</a>`).join('')}</p>
+      ${item.whyItMatters ? `<small>${esc(item.whyItMatters)}</small>` : ''}</div></li>`;
+  }).join('');
+  return `<article class="answer"><div class="answer-head"><span class="ai-badge" aria-hidden="true">AI</span>
+      <small>${t('search.basis', {n: sources.length})}${state.search.result?.source === 'live' ? ' · ' + t('search.elapsed', {s: elapsed.toFixed(0)}) : ''}</small></div>
+    <ol class="answer-points">${points}</ol><small class="muted">${t('search.cite')}</small></article>
+    <section class="block"><h2>${t('search.sourcesN', {n: sources.length})}</h2><div class="source-strip">${sources.map((s, i) => {
+      const url = safeUrl(s.url);
+      return `<a id="src-${i + 1}" ${url ? `href="${esc(url)}" target="_blank" rel="noopener noreferrer"` : ''}><span class="n">[${i + 1}]</span><strong>${esc(s.name)}</strong><small>${esc(ago(s.publishedAt))}</small></a>`;
+    }).join('')}</div></section>`;
+}
+function miniCard(item) {
+  return `<button class="mini-card" data-go="/card/${esc(item.id)}">${hero(item, 'mini-image')}<span><strong>${esc(item.headline)}</strong>
+    <small>${esc([item.sources?.[0]?.name, ago(item.publishedAt)].filter(Boolean).join(' · '))}${item.kind === 'ai' ? ' · AI' : ''}</small></span></button>`;
+}
+async function runSearch(query) {
+  const s = state.search;
+  if (s.running) return;
+  Object.assign(s, {q: query, running: true, result: null, related: [], stage: '', error: null, started: performance.now(), finished: 0});
+  remember(query);
+  go('/search?q=' + encodeURIComponent(query));
+  const redraw = () => {
+    const box = root.querySelector('#search-results');
+    if (box && parseHash().path === '/search') box.innerHTML = searchResults();
+  };
+  redraw();
+  const timer = setInterval(redraw, 250);
+  try {
+    s.result = await streamSearch(query, ({stage, related}) => { s.stage = stage; s.related = related ?? []; redraw(); });
+    if (s.result.source === 'live') refreshSession();
+  } catch (error) {
+    s.error = error;
+  } finally {
+    clearInterval(timer);
+    s.running = false;
+    s.finished = performance.now();
+    if (parseHash().path === '/search') render();
+  }
+}
+
+// ---------- 收藏 ----------
+async function savedPage(token) {
+  paint(screen(`<div class="page"><h1>${t('saved.title')}</h1><div class="center-state"><span class="spinner" aria-hidden="true"></span></div></div>`, true, '/saved'));
+  const {items} = await api('/feed/saved');
+  if (token !== renderToken) return;
+  paint(screen(`<div class="page saved"><h1>${t('saved.title')}</h1>${items.length
+    ? `<div class="mini-cards">${items.map(miniCard).join('')}</div>` : `<div class="empty">${icon('bookmark', 28)}<p>${t('saved.empty')}</p></div>`}</div>`, true, '/saved'));
+}
+
+// ---------- 我的 ----------
+function mePage() {
+  const prefs = state.prefs ?? {};
+  const session = state.session ?? {};
+  const pro = session.plan === 'pro';
+  const limits = session.limits ?? {};
+  const used = session.used ?? {};
+  const quota = (label, kind) => `<div class="row"><span>${label}</span><span>${used[kind] ?? 0} / ${limits[kind] == null ? t('me.unlimited') : limits[kind]}</span></div>`;
+  const mine = new Set(Object.entries(prefs.topics ?? {}).filter(([, w]) => w > 0).map(([k]) => k));
+  const name = state.user?.name || state.user?.email || '';
+  return screen(`<div class="page me">
+    <h1>${t('me.title')}</h1>
+    <div class="profile"><span class="avatar" aria-hidden="true">${esc(name.slice(0, 1).toUpperCase())}</span>
+      <span><strong>${esc(state.user?.name || '')}</strong><small>${esc(state.user?.email || '')} · ${t(pro ? 'me.pro' : 'me.free')}</small></span></div>
+    <section class="group"><h2>${t('me.reading')}</h2>
+      <div class="field"><span>${t('me.language')}</span><div class="segmented three">${LANGS.map(l =>
+        `<button data-act="set-lang" data-value="${l.id}" aria-pressed="${state.lang === l.id}">${esc(l.name)}</button>`).join('')}</div></div>
+      <div class="field"><span>${t('me.country')}</span><div class="segmented two">${['MY', 'WORLD'].map(c =>
+        `<button data-act="set-country" data-value="${c}" aria-pressed="${(prefs.feedCountry ?? 'MY') === c}">${t('country.' + c)}</button>`).join('')}</div></div>
+      <div class="field"><span>${t('me.topics')} <small class="muted">${t('me.topicsHint')}</small></span><div class="chips">${TOPICS.map(topic =>
+        `<button class="chip" data-act="set-topic" data-value="${topic.id}" aria-pressed="${mine.has(topic.id)}">${esc(topic[state.lang])}</button>`).join('')}</div></div>
+    </section>
+    <section class="group"><h2>${t('me.notify')}</h2>${pushAvailable()
+      ? `<div class="button-list"><button data-act="push-on">${t('me.pushOn')}</button><button data-act="push-test">${t('me.pushTest')}</button><button data-act="push-off">${t('me.pushOff')}</button></div>`
+      : `<p class="muted small">${t('me.pushNone')}</p>`}</section>
+    <section class="group"><h2>${t('me.plan')}</h2>
+      <div class="rows"><div class="row"><strong>${t(pro ? 'me.pro' : 'me.free')}</strong><span class="muted">${t('me.today')}</span></div>
+        ${quota(t('me.aiCards'), 'ai_card')}${quota(t('me.searches'), 'search')}${quota(t('me.asks'), 'ask')}</div>
+      ${pro ? '' : `<p class="upgrade">${t('me.upgrade')}</p>`}</section>
+    <section class="group"><h2>${t('me.account')}</h2><button class="btn btn-danger" data-act="signout">${t('me.signout')}</button></section>
+  </div>`, true, '/me');
+}
+async function changePreference(button, patch, resetFeed = true) {
+  button.disabled = true;
+  try {
+    await savePreferences(patch);
+    if (resetFeed) { state.feed = freshFeed(''); state.cards.clear(); }
+    toast(t('me.saved'));
+  } catch (error) {
+    toast(errorText(error), 'error');
+  }
+  render();
+}
+
+// ---------- 推送 ----------
+function pushAvailable() {
+  return Boolean(state.session?.push && config.firebase && config.vapidKey && 'Notification' in window && 'serviceWorker' in navigator);
+}
+const tokenKey = () => 'nai-push:' + state.user?.uid;
+async function firebase() {
+  if (!firebaseApp) {
+    const {initializeApp} = await import(firebaseSdk + 'firebase-app.js');
+    firebaseApp = initializeApp(config.firebase);
+  }
+  pushSDK ??= await import(firebaseSdk + 'firebase-messaging.js');
+  if (!await pushSDK.isSupported()) throw Error('UNSUPPORTED');
+  return pushSDK.getMessaging(firebaseApp);
+}
+async function push(action) {
+  if (!pushAvailable()) return toast(t('push.unsupported'), 'error');
+  let token = localStorage.getItem(tokenKey());
+  if (action === 'test') {
+    if (!token) return toast(t('push.first'));
+    await api('/push/test', {token});
+    return toast(t('push.test'));
+  }
+  let messaging;
+  try { messaging = await firebase(); } catch { return toast(t('push.unsupported'), 'error'); }
+  if (action === 'off') {
+    if (token) await api('/push/remove', {token});
+    await pushSDK.deleteToken(messaging).catch(() => {});
+    localStorage.removeItem(tokenKey());
+    return toast(t('push.disabled'));
+  }
+  if (await Notification.requestPermission() !== 'granted') return toast(t('push.denied'), 'error');
+  const serviceWorkerRegistration = await navigator.serviceWorker.register('./firebase-messaging-sw.js');
+  token = await pushSDK.getToken(messaging, {vapidKey: config.vapidKey, serviceWorkerRegistration});
+  await api('/push/register', {token});
+  localStorage.setItem(tokenKey(), token);
+  toast(t('push.enabled'));
+}
+
+// ---------- 事件 ----------
+document.addEventListener('click', async event => {
+  const target = event.target.closest('[data-go], [data-act]');
+  if (!target || target.disabled) return;
+  if (target.dataset.go && !target.dataset.act) {
+    if (event.target.closest('a[href]')) return;
+    return go(target.dataset.go);
+  }
+  const act = target.dataset.act;
+  const route = parseHash();
+  const cardId = route.path.startsWith('/card/') ? route.path.split('/')[2] : null;
+  try {
+    switch (act) {
+      case 'reload': return render();
+      case 'reconnect': return connect();
+      case 'next': return scrollReel(1);
+      case 'scroll-top': {
+        const channel = root.querySelector('.channels button:not([aria-current])');
+        channel?.scrollIntoView({inline: 'center', block: 'nearest', behavior: 'smooth'});
+        channel?.focus({preventScroll: true});
+        return;
+      }
+      case 'feed-retry': state.feed.error = null; return loadMoreFeed();
+      case 'save': case 'more': case 'less': return cardAction(target);
+      case 'back': return history.length > 1 ? history.back() : go('/feed');
+      case 'share': {
+        const url = location.href.split('?')[0];
+        if (navigator.share) return navigator.share({title: state.cards.get(cardId)?.item.headline, url}).catch(() => {});
+        await navigator.clipboard.writeText(url);
+        return toast(t('act.copied'));
+      }
+      case 'tab':
+        root.querySelectorAll('[role="tab"]').forEach(tab => tab.setAttribute('aria-selected', String(tab === target)));
+        root.querySelectorAll('.tab-panel').forEach(panel => { panel.hidden = panel.dataset.panel !== target.dataset.tab; });
+        return;
+      case 'ask-open': return go(`/card/${cardId}?ask=1`, true);
+      case 'ask-close': return go(`/card/${cardId}`, true);
+      case 'ask-preset':
+        if (!route.params.get('ask')) history.replaceState(null, '', `#/card/${cardId}?ask=1`);
+        return ask(cardId, {preset: target.dataset.preset});
+      case 'ask-search': return go('/search?q=' + encodeURIComponent(state.cards.get(cardId)?.item.originalTitle ?? ''));
+      case 'search-again': return runSearch(target.dataset.q);
+      case 'clear-recent': localStorage.removeItem('nai-recent'); return render();
+      case 'onb-lang': onboardingState().lang = target.dataset.value; setLanguage(target.dataset.value, false); return render();
+      case 'onb-topic': {
+        const topics = onboardingState().topics;
+        topics.has(target.dataset.value) ? topics.delete(target.dataset.value) : topics.add(target.dataset.value);
+        return render();
+      }
+      case 'onb-country': onboardingState().country = target.dataset.value; return render();
+      case 'onb-push': target.disabled = true; await push('on'); target.disabled = false; return;
+      case 'onb-finish': return finishOnboarding(target);
+      case 'set-lang': target.disabled = true; await setLanguage(target.dataset.value); toast(t('me.saved')); return render();
+      case 'set-country': return changePreference(target, {feedCountry: target.dataset.value});
+      case 'set-topic': {
+        const topics = {...(state.prefs?.topics ?? {})};
+        if (topics[target.dataset.value] > 0) delete topics[target.dataset.value]; else topics[target.dataset.value] = 4;
+        return changePreference(target, {topics});
+      }
+      case 'push-on': return await push('on');
+      case 'push-test': return await push('test');
+      case 'push-off': return await push('off');
+      case 'signout': {
+        const token = localStorage.getItem(tokenKey());
+        if (token && state.session) await api('/push/remove', {token}).catch(() => {});
+        localStorage.removeItem(tokenKey());
+        await authApi('signout', {});
+        Object.assign(state, {user: null, session: null, prefs: null, feed: freshFeed(''), onboarding: null});
+        state.cards.clear(); state.asks.clear();
+        return go('/', true);
+      }
+    }
+  } catch (error) {
+    toast(errorText(error), 'error');
+  }
 });
 
-function confirmSettings(proposal) {
-  const fields = {language:'语言',digestLength:'简报长度',writingStyle:'风格',timezone:'时区',deliveryTime:'推送时间',
-    deliveryEnabled:'每日任务',topics:'主题',regions:'地区',sources:'来源',exclusions:'排除词'};
-  const dialog = document.createElement('dialog');
-  const text = value => typeof value === 'boolean' ? (value?'开启':'关闭') :
-    Array.isArray(value) ? (value.join('、') || '无') : typeof value === 'object' ? (Object.keys(value).join('、') || '无') : value;
-  const changes = Object.keys(fields).filter(key => JSON.stringify(proposal.old_value[key]) !== JSON.stringify(proposal.new_value[key]));
-  dialog.innerHTML = '<h2>确认更改</h2><div class="row-panel">'+changes.map(key => row(fields[key],text(proposal.old_value[key])+' → '+text(proposal.new_value[key]))).join('')+
-    '</div><form method="dialog" class="actions"><button class="outline-button" value="cancel">取消</button><button class="pill-button" value="confirm">确认</button></form>';
-  document.querySelector('#news-daybreak').append(dialog);
-  dialog.showModal();
-  return new Promise(resolve => dialog.addEventListener('close',() => {
-    resolve(dialog.returnValue === 'confirm'?'confirm':'cancel');
-    dialog.remove();
-  },{once:true}));
-}
+document.addEventListener('change', event => {
+  if (event.target.dataset.change === 'ui-lang') { setLanguage(event.target.value, false); render(); }
+});
 
-function entries(raw) {
-  return [...new Set(String(raw).split(/[,，]/).map(entry => entry.trim()).filter(Boolean))];
-}
-
-function priorities(raw, existing) {
-  return Object.fromEntries(entries(raw).map(key => [key,Object.hasOwn(existing,key)?existing[key]:3]));
-}
-
-const tokenKey = () => 'daybreak-push:'+user.uid;
-function storyReference(element) {
-  return element ? {digestId:element.dataset.story,position:Number(element.dataset.position)} : null;
-}
-let pushSDK;
-async function push(action) {
-  if (!app || !session.push || !settings.vapidKey || !('Notification' in window) || !('serviceWorker' in navigator)) {
-    return message('此环境暂不能启用手机推送。');
-  }
-  if (action === 'enable-push' && await Notification.requestPermission() !== 'granted') return message('未授予系统通知权限。');
-  let token = localStorage.getItem(tokenKey());
-  if (action === 'test-push') {
-    if (!token) return message('请先启用此设备的通知。');
-    await api('/push/test',{token});
-    return message('测试通知已提交，请查看系统通知栏。');
-  }
-  pushSDK ??= await import(sdk+'firebase-messaging.js');
-  if (!await pushSDK.isSupported()) return message('此浏览器不支持 Firebase 通知。');
-  const messaging = pushSDK.getMessaging(app);
-  if (action === 'remove-push') {
-    if (token) await api('/push/remove',{token});
-    await pushSDK.deleteToken(messaging);
-    localStorage.removeItem(tokenKey());
-    return message('此设备的通知已关闭。');
-  }
-  const serviceWorkerRegistration = await navigator.serviceWorker.register('./firebase-messaging-sw.js');
-  token = await pushSDK.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration});
-  await api('/push/register',{token});
-  localStorage.setItem(tokenKey(),token);
-  message('手机通知已启用。');
-}
-
-async function submit(form) {
+document.addEventListener('submit', async event => {
+  const form = event.target.closest('form[data-form]');
+  if (!form) return;
+  event.preventDefault();
   const values = new FormData(form);
   const type = form.dataset.form;
-  if (type === 'search') return go('discover',values.get('q'));
-  if (type === 'fresh-news') {
-    const feedback = document.querySelector('#fresh-news-status');
-    const timing = document.querySelector('#fresh-news-timing');
-    const results = document.querySelector('#fresh-news-results');
-    const query = String(values.get('q')).trim();
-    const submitButton = form.querySelector('button');
-    submitButton.disabled = true;
-    feedback.textContent = '正在查找报道…';
-    results.replaceChildren();
-    const started = performance.now();
-    const elapsed = () => ((performance.now()-started)/1000).toFixed(1)+' 秒';
-    timing.textContent = '已用时 0.0 秒';
-    const timer = setInterval(()=>{
-      if (!timing.isConnected) clearInterval(timer);
-      else timing.textContent = '已用时 '+elapsed();
-    },150);
-    let hasPreview = false;
-    try {
-      const result = await liveSearch(query,({stage,related})=>{
-        if (!feedback.isConnected) return;
-        if (related.length) {
-          hasPreview = true;
-          results.innerHTML = relatedList(related,query);
-        }
-        feedback.textContent = stage==='generation' ? '正在整理 AI 简报，已找到的报道可以先阅读。' :
-          hasPreview ? '已显示相关报道，正在检查最新来源…' : '正在查找报道…';
-      });
-      if (!feedback.isConnected) return;
-      feedback.textContent = result.digestId ? 'AI 搜索简报已生成。' : result.warning
-        ? explainError(new Error(result.warning)) : result.related?.length
-          ? '已找到原文。AI 未选出适合整理的报道。'
-          : '没有找到相关报道。';
-      const sourceResults = relatedList(result.related ?? [],query);
-      const cards = result.briefing ? storyList(items(result.briefing),false,true) : '';
-      results.innerHTML = result.digestId
-        ? cards+routeButton('查看 AI 简报',digestLink(result.digestId),'spark','pill-button')+accordion('搜索来源','external',sourceResults)
-        : sourceResults;
-    } catch (error) {
-      feedback.textContent = explainError(error);
-      if (!hasPreview) results.innerHTML = relatedList([],query);
-    } finally {
-      clearInterval(timer);
-      timing.textContent = '总耗时 '+elapsed();
-      submitButton.disabled = false;
-    }
-    return;
-  }
-  if (type === 'signup' || type === 'signin') {
-    const credentials = {email:values.get('email'),password:values.get('password')};
-    await neonRequest(type,type === 'signup' ? {...credentials,name:values.get('name')} : credentials);
-    await loadNeonSession(type === 'signin');
-    if (!user && type === 'signup') {
-      await go('signin');
-      message('账号已创建，请登录。');
-    }
+  if (type === 'search') {
+    const query = String(values.get('q') ?? '').trim();
+    if (query) runSearch(query);
     return;
   }
   if (type === 'ask') {
-    const current = storyReference(form.closest('[data-story]'));
-    const answer = document.querySelector('#answer');
-    answer.textContent = '正在解读…';
-    try { answer.textContent = (await api('/ask',{...current,question:values.get('question')})).text; }
-    catch (error) { answer.textContent = explainError(error); }
+    const question = String(values.get('question') ?? '').trim();
+    const cardId = parseHash().path.split('/')[2];
+    form.reset();
+    if (question) ask(cardId, {question});
     return;
   }
-  if (type === 'preferences' || type === 'delivery') {
-    const {document:before,version} = await api('/preferences');
-    if (version !== Number(form.dataset.version)) throw Error('STALE');
-    const preferences = type === 'delivery' ? {...before,deliveryEnabled:values.has('enabled'),deliveryTime:values.get('time'),timezone:values.get('zone')} :
-      {...before,language:values.get('language'),digestLength:values.get('length'),exclusions:entries(values.get('exclusions')),
-        topics:priorities(values.get('topics'),before.topics),regions:priorities(values.get('regions'),before.regions),sources:priorities(values.get('sources'),before.sources)};
-    const proposal = await api('/preferences/propose',{preferences,version});
-    const decision = await confirmSettings(proposal);
-    await api('/preferences/decide',{id:proposal.id,decision});
-    if (decision === 'confirm') {
-      message('设置已更新。');
-      await go('profile');
+  if (type === 'signin' || type === 'signup') {
+    const button = form.querySelector('button[type="submit"]');
+    const error = form.querySelector('.form-error');
+    button.disabled = true;
+    error.textContent = '';
+    try {
+      const credentials = {email: values.get('email'), password: values.get('password')};
+      await authApi(type, type === 'signup' ? {...credentials, name: values.get('name')} : credentials);
+      await loadAccount();
+      if (!state.user && type === 'signup') { toast(t('auth.created')); return go('/signin'); }
+      go(state.prefs?.onboarded ? '/feed' : '/welcome/1', true);
+    } catch (problem) {
+      error.textContent = errorText(problem);
+      button.disabled = false;
     }
   }
-}
-
-document.addEventListener('submit',event => {
-  const form = event.target;
-  if (!form.dataset.form) return;
-  event.preventDefault();
-  const control = event.submitter ?? form.querySelector('[type="submit"]');
-  if (control?.disabled) return;
-  const notice = form.querySelector('[data-auth-notice]');
-  const label = control?.textContent;
-  if (control) control.disabled = true;
-  if (notice && control) {
-    notice.textContent = '';
-    control.textContent = form.dataset.form === 'signin' ? '登录中…' : '提交中…';
-  }
-  submit(form).catch(error => {
-    if (notice) notice.textContent = explainError(error);
-    else message(explainError(error),'error');
-  }).finally(() => {
-    if (!control) return;
-    control.disabled = false;
-    if (notice) control.textContent = label;
-  });
 });
 
-function changeStory(control, action) {
-  const parent = control.closest('[data-story]');
-  const reference = storyReference(parent);
-  if (!reference) return;
-  const key = storyKey({digest_id:reference.digestId,position:reference.position});
-  const work = (storyActions.get(key) ?? Promise.resolve()).then(async()=>{
-    const selector = '[data-story="'+reference.digestId+'"][data-position="'+reference.position+'"]';
-    if (action === 'save') {
-      const saved = control.getAttribute('aria-pressed') !== 'true';
-      await api('/story/save',{...reference,saved});
-      const rendered = [...document.querySelectorAll(selector+' [data-action="save"]')];
-      for (const button of new Set([...rendered,control])) {
-        button.setAttribute('aria-pressed',String(saved));
-        button.querySelector('span').textContent = saved ? '已收藏' : '收藏';
-      }
-      message(saved ? '已收藏' : '已取消收藏');
-      if (view==='saved' && !saved && storyActions.get(key)===work) {
-        parent.remove();
-        const list = screen.querySelector('.story-list');
-        if (list && !list.childElementCount) list.outerHTML = empty('这里还没有新闻。');
-      }
-    } else {
-      await api('/story/feedback',{...reference,direction:action});
-      for (const button of document.querySelectorAll(selector+' [data-action="more"],'+selector+' [data-action="less"]')) {
-        button.setAttribute('aria-pressed',String(button.dataset.action===action));
-      }
-      message(action==='more' ? '已记录：多看类似' : '已记录：少看类似');
-    }
-  }).catch(error => message(explainError(error),'error')).finally(()=>{
-    if (storyActions.get(key)===work) storyActions.delete(key);
-  });
-  storyActions.set(key,work);
-}
-
-document.addEventListener('click',async event => {
-  const control = event.target.closest('button');
-  const data = control?.dataset;
-  if (!data) return;
-  if (data.route) return go(data.route);
-  if (!data.action) return;
-  if (['save','more','less'].includes(data.action)) return changeStory(control,data.action);
-  control.disabled = true;
-  try {
-    if (data.action === 'retry') {
-      const target = readLocation();
-      await go(target.route,target.search,{history:'skip'});
-    } else if (data.action === 'connect-auth') {
-      initialView = readLocation();
-      await connectNeonAuth();
-    } else if (data.action === 'refresh-session') await loadNeonSession();
-    else if (data.action === 'logout') {
-      const token = localStorage.getItem(tokenKey());
-      if (token && session) {
-        await api('/push/remove',{token});
-        localStorage.removeItem(tokenKey());
-      }
-      await neonRequest('signout',{});
-      await loadNeonSession();
-    } else if (data.action.endsWith('-push')) await push(data.action);
-  } catch (error) { message(explainError(error),'error'); }
-  finally {control.disabled = false;}
+// 电脑上用键盘翻推荐流：↓ / j 下一条，↑ / k 上一条。
+document.addEventListener('keydown', event => {
+  if (!parseHash().path.startsWith('/feed') || event.target.closest('input, textarea, select')) return;
+  if (['ArrowDown', 'j', 'PageDown'].includes(event.key)) { event.preventDefault(); scrollReel(1); }
+  if (['ArrowUp', 'k', 'PageUp'].includes(event.key)) { event.preventDefault(); scrollReel(-1); }
+  if (event.key === 'Escape' && parseHash().params.get('ask')) go(parseHash().path, true);
 });
 
-if (initialView.route !== 'home') screen.innerHTML = authForm(initialView.route === 'signup' ? 'signup' : 'signin');
-await connectNeonAuth();
-
-// 手机推送（可选）：firebase-config.js 里填了 Firebase 公开配置和 VAPID 公钥才会启用。
-if (settings.firebase && settings.vapidKey) {
+// ---------- 启动 ----------
+async function connect() {
+  state.auth = 'checking';
+  render();
   try {
-    const {initializeApp} = await import(sdk+'firebase-app.js');
-    app = initializeApp(settings.firebase);
-    if ('serviceWorker' in navigator && 'Notification' in window) {
-      pushSDK = await import(sdk+'firebase-messaging.js');
-      if (await pushSDK.isSupported()) pushSDK.onMessage(pushSDK.getMessaging(app),async payload => {
-        const worker = await navigator.serviceWorker.getRegistration();
-        if (worker && Notification.permission === 'granted') await worker.showNotification('AI News Agent',{
-          body:payload.data?.kind === 'test' ? '手机通知已启用。' : '你的新闻简报已准备好。',
-          icon:'./icon.svg',tag:payload.data?.kind === 'test' ? 'news-test' : 'daily-news',
-        });
-      });
-    }
+    const {enabled} = await authApi('config');
+    state.auth = enabled ? 'ready' : 'disabled';
+    if (enabled) await loadAccount();
   } catch {
-    app = undefined;
+    state.auth = 'unavailable';
   }
+  // 已登录但读不到账号资料：留在登录页显示原因。
+  if (state.user && !state.session) return go('/signin', true);
+  render();
+}
+
+setLanguage(state.lang, false);
+await connect();
+
+// 前台收到推送时，用系统通知显示。
+if (config.firebase && config.vapidKey && 'serviceWorker' in navigator && 'Notification' in window) {
+  firebase().then(messaging => pushSDK.onMessage(messaging, async payload => {
+    const worker = await navigator.serviceWorker.getRegistration();
+    if (worker && Notification.permission === 'granted') {
+      await worker.showNotification('AI News Agent', {body: payload.notification?.body ?? payload.data?.body ?? 'AI News Agent', icon: './icon.svg', tag: payload.data?.kind ?? 'news'});
+    }
+  })).catch(() => {});
 }

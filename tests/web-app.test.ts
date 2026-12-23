@@ -90,7 +90,7 @@ test('full source headlines and historical RSS remain searchable when Brave is o
     throw new NewsNowError('BRAVE_BUDGET_EXCEEDED','retrieval');
   });
   assert.equal(status,200);
-  assert.deepEqual(search,{digestId:null,warning:'BRAVE_BUDGET_EXCEEDED',related:result && 'related' in result ? result.related : []});
+  assert.deepEqual(search,{digestId:null,warning:'BRAVE_BUDGET_EXCEEDED',source:'live',cards:[],related:result && 'related' in result ? result.related : []});
   const local = {...source,id:'local-fixture',url:'https://publisher.example.test/local.xml',category:'malaysia'};
   const report = {...candidate,url:'https://publisher.example.test/transport',title:'New railway timetable unveiled',
     excerpt:'Officials announced a change for commuters in Kuala Lumpur.'};
